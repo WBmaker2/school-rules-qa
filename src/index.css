@@ -1,0 +1,111 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, system-ui,
+      Roboto, "Helvetica Neue", "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic",
+      sans-serif;
+    --surface-canvas: #f4f6fa;
+    --surface-panel: #ffffff;
+    --surface-subtle: #f8fafc;
+    --border-subtle: #e2e8f0;
+    --text-primary: #131c2e;
+    --text-secondary: #475569;
+    --accent-primary: #1d4ed8;
+    --accent-soft: #eff6ff;
+  }
+
+  html,
+  body {
+    font-family: var(--font-sans);
+    color: var(--text-primary);
+    background-color: var(--surface-canvas);
+    font-feature-settings: "tnum" on, "lnum" on;
+  }
+}
+
+/* Native modal dialog best practices (Modern Web Guidance) */
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  max-height: calc(100dvh - 2rem);
+}
+
+dialog::backdrop {
+  background: rgba(15, 23, 42, 0.52);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Subtle custom scrollbars for 3-pane workspace */
+.workspace-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+.workspace-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.workspace-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.workspace-scroll::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 9999px;
+}
+
+.workspace-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: #94a3b8;
+}
+
+/* Highlight flash animation for citation jump */
+@keyframes citationPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(37, 99, 235, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0);
+  }
+}
+
+.citation-highlight-pulse {
+  animation: citationPulse 1.1s ease-out 2;
+}
+
+/* Official A4 print layout */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 18mm 16mm;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #111827 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-break-inside-avoid {
+    break-inside: avoid;
+  }
+
+  .print-page-break {
+    break-before: page;
+  }
+}

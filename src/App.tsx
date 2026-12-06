@@ -1,0 +1,450 @@
+import { useCallback, useEffect, useState } from 'react';
+import type {
+  ActiveCitationSelection,
+  AppSettings,
+  ChatMessage,
+  NoticeFallbackAttachment,
+  NoticeSource,
+  UrlContextCheckResult,
+} from './types/rulesQa';
+import { ApiKeyModal } from './components/ApiKeyModal';
+import { ChatWorkspace } from './components/chat/ChatWorkspace';
+import { CitationPanel } from './components/citations/CitationPanel';
+import { HeaderBar } from './components/HeaderBar';
+import { NoticeSourcePanel } from './components/vault/NoticeSourcePanel';
+import { RegulationVaultPanel } from './components/vault/RegulationVaultPanel';
+import { useQaChat } from './hooks/useQaChat';
+import { useRegulationVault } from './hooks/useRegulationVault';
+import {
+  buildMarkdownReport,
+  buildSessionFaqHwpx,
+  buildSingleQaHwpx,
+  triggerBlobDownload,
+} from './services/hwpx/hwpxExportBuilder';
+import { getModeKoreanLabel, getVerdictKoreanLabel } from './services/hwpx/templates/qaSectionXml';
+import {
+  loadNotices,
+  loadSettings,
+  saveNotices,
+  saveSettings,
+} from './services/storageManager';
+
+export function App() {
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [notices, setNotices] = useState<NoticeSource[]>(() => loadNotices());
+  const [apiModalOpen, setApiModalOpen] = useState(false);
+  const [citationDrawerOpen, setCitationDrawerOpen] = useState(false);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    saveSettings(settings);
+  }, [settings]);
+
+  useEffect(() => {
+    saveNotices(notices);
+  }, [notices]);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => {
+      setToastMessage((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  }, []);
+
+  const updateSettings = useCallback((patch: Partial<AppSettings>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const vault = useRegulationVault({
+    settings,
+    onStoreNameChange: (storeName) => updateSettings({ fileSearchStoreName: storeName }),
+  });
+
+  const handleApplyUrlResults = useCallback((results: UrlContextCheckResult[]) => {
+    if (results.length === 0) return;
+    const resultMap = new Map(results.map((r) => [r.url, r]));
+    setNotices((prev) =>
+      prev.map((notice) => {
+        const matched = resultMap.get(notice.url);
+        if (!matched) return notice;
+        return {
+          ...notice,
+          status: matched.status,
+          lastCheckedAt: new Date().toISOString(),
+        };
+      })
+    );
+  }, []);
+
+  const qa = useQaChat({
+    settings,
+    documents: vault.documents,
+    notices,
+    onApplyUrlResults: handleApplyUrlResults,
+  });
+
+  // Notice handlers
+  const handleAddNotice = useCallback((url: string, label?: string) => {
+    const newNotice: NoticeSource = {
+      id: `notice-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      url,
+      label,
+      status: 'idle',
+      selected: true,
+      addedAt: new Date().toISOString(),
+    };
+    setNotices((prev) => [newNotice, ...prev]);
+  }, []);
+
+  const handleToggleNotice = useCallback((noticeId: string) => {
+    setNotices((prev) =>
+      prev.map((n) => (n.id === noticeId ? { ...n, selected: !n.selected } : n))
+    );
+  }, []);
+
+  const handleDeleteNotice = useCallback((noticeId: string) => {
+    setNotices((prev) => prev.filter((n) => n.id !== noticeId));
+  }, []);
+
+  const handleAttachFallback = useCallback(
+    (noticeId: string, attachment: NoticeFallbackAttachment) => {
+      setNotices((prev) =>
+        prev.map((n) =>
+          n.id === noticeId
+            ? {
+                ...n,
+                selected: true,
+                fallbackAttachment: attachment,
+              }
+            : n
+        )
+      );
+      showToast(`공지 폴백 자료("${attachment.title}")가 연결되었습니다.`);
+    },
+    [showToast]
+  );
+
+  const handleRemoveFallback = useCallback((noticeId: string) => {
+    setNotices((prev) =>
+      prev.map((n) => (n.id === noticeId ? { ...n, fallbackAttachment: undefined } : n))
+    );
+  }, []);
+
+  const handleAddStandaloneFallback = useCallback(
+    (attachment: NoticeFallbackAttachment) => {
+      const newNotice: NoticeSource = {
+        id: `notice-fb-${Date.now()}`,
+        url: '',
+        label: attachment.title,
+        status: 'success',
+        selected: true,
+        addedAt: new Date().toISOString(),
+        fallbackAttachment: attachment,
+      };
+      setNotices((prev) => [newNotice, ...prev]);
+      showToast(`공지 첨부 자료("${attachment.title}")가 추가되었습니다.`);
+    },
+    [showToast]
+  );
+
+  const handleLoadSampleNotice = useCallback(() => {
+    const sampleUrl = 'https://www.sen.go.kr/notice/2026-academic-eval-guide';
+    setNotices((prev) => {
+      if (prev.some((n) => n.url === sampleUrl)) return prev;
+      return [
+        {
+          id: 'sample-notice-sen-2026',
+          url: sampleUrl,
+          label: '2026학년도 학업성적관리 시행지침 개정 공지 (샘플)',
+          status: 'idle',
+          selected: true,
+          addedAt: new Date().toISOString(),
+        },
+        ...prev,
+      ];
+    });
+  }, []);
+
+  const handleSetupDemoWorkspace = useCallback(() => {
+    vault.loadSampleDocuments();
+    handleLoadSampleNotice();
+    showToast('샘플 학교 규정집 2건과 교육청 공지 1건이 준비되었습니다.');
+  }, [vault, handleLoadSampleNotice, showToast]);
+
+  // Footnote click: highlight in right panel & open drawer on narrow viewports
+  const handleClickFootnote = useCallback(
+    (selection: ActiveCitationSelection) => {
+      qa.selectCitation(selection);
+      if (window.innerWidth < 1280) {
+        setCitationDrawerOpen(true);
+      }
+    },
+    [qa]
+  );
+
+  // Export handlers
+  const handleExportSingleHwpx = useCallback(
+    async (targetMessage?: ChatMessage) => {
+      const msg = targetMessage ?? qa.activeMessage;
+      if (!msg?.answer) {
+        showToast('내보낼 Q&A 답변을 먼저 선택해 주세요.');
+        return;
+      }
+      const exported = await buildSingleQaHwpx(msg, settings.schoolName);
+      triggerBlobDownload(exported.blob, exported.fileName);
+      showToast(`HWPX 근거 확인서(${exported.fileName})를 저장했습니다.`);
+    },
+    [qa.activeMessage, settings.schoolName, showToast]
+  );
+
+  const handleExportSessionHwpx = useCallback(async () => {
+    const exported = await buildSessionFaqHwpx(qa.messages, settings.schoolName);
+    triggerBlobDownload(exported.blob, exported.fileName);
+    showToast(`세션 인수인계 FAQ집(${exported.fileName})을 저장했습니다.`);
+  }, [qa.messages, settings.schoolName, showToast]);
+
+  const handleCopyMarkdown = useCallback(async () => {
+    const md = buildMarkdownReport(qa.messages, settings.schoolName);
+    if (!md) return;
+    await navigator.clipboard.writeText(md);
+    showToast('마크다운 검토 보고서를 클립보드에 복사했습니다.');
+  }, [qa.messages, settings.schoolName, showToast]);
+
+  const handlePrintA4 = useCallback(() => {
+    window.print();
+  }, []);
+
+  const citationCount =
+    (qa.activeMessage?.answer?.schoolRuleRefs.length ?? 0) +
+    (qa.activeMessage?.answer?.officeNoticeRefs.length ?? 0);
+
+  const printableAnswers = qa.messages.filter((m) => m.role === 'assistant' && m.answer);
+
+  return (
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#F4F6FA]">
+      <HeaderBar
+        settings={settings}
+        stats={qa.stats}
+        messages={qa.messages}
+        activeMessage={qa.activeMessage}
+        onOpenApiKeyModal={() => setApiModalOpen(true)}
+        onExportSingleHwpx={() => handleExportSingleHwpx()}
+        onExportSessionHwpx={handleExportSessionHwpx}
+        onCopyMarkdown={handleCopyMarkdown}
+        onPrintA4={handlePrintA4}
+        onResetSession={qa.clearSession}
+        onToggleCitationDrawer={() => setCitationDrawerOpen((v) => !v)}
+        citationCount={citationCount}
+      />
+
+      {/* Main 3-Pane Workspace (28% / 44% / 28% on desktop) */}
+      <div className="no-print flex min-h-0 flex-1 overflow-hidden">
+        {/* Left Pane: Vault + Notice Sources (28%) */}
+        <aside className="flex w-72 shrink-0 flex-col border-r border-slate-200 bg-white lg:w-[28%] lg:max-w-[380px]">
+          <RegulationVaultPanel
+            documents={vault.documents}
+            quotaStatus={vault.quotaStatus}
+            uploadProgressText={vault.uploadProgressText}
+            uploadError={vault.uploadError}
+            quotaWarning={vault.quotaWarning}
+            onClearFeedback={vault.clearUploadFeedback}
+            onUploadFiles={vault.uploadFiles}
+            onToggleSelect={vault.toggleDocumentSelection}
+            onDeleteDocument={vault.deleteDocument}
+            onLoadSamples={vault.loadSampleDocuments}
+          />
+          <NoticeSourcePanel
+            notices={notices}
+            onAddNotice={handleAddNotice}
+            onToggleNotice={handleToggleNotice}
+            onDeleteNotice={handleDeleteNotice}
+            onAttachFallback={handleAttachFallback}
+            onRemoveFallback={handleRemoveFallback}
+            onAddStandaloneFallback={handleAddStandaloneFallback}
+            onLoadSampleNotice={handleLoadSampleNotice}
+          />
+        </aside>
+
+        {/* Center Pane: Q&A Chat Workspace (44%) */}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <ChatWorkspace
+            messages={qa.messages}
+            activeMessageId={qa.activeMessage?.id ?? null}
+            currentMode={qa.currentMode}
+            hasApiKey={Boolean(settings.apiKey.trim())}
+            deepVerifyMode={settings.deepVerifyMode}
+            isRunning={qa.isRunning}
+            pipelineState={qa.pipelineState}
+            onToggleDeepVerify={() =>
+              updateSettings({ deepVerifyMode: !settings.deepVerifyMode })
+            }
+            onAskQuestion={(q) => qa.askQuestion(q)}
+            onSelectMessage={qa.setActiveMessageId}
+            onClickFootnote={handleClickFootnote}
+            onToggleStep={qa.toggleChecklistStep}
+            onExportSingleHwpx={(msg) => handleExportSingleHwpx(msg)}
+            onOpenApiKeyModal={() => setApiModalOpen(true)}
+            onSetupDemoWorkspace={handleSetupDemoWorkspace}
+          />
+        </div>
+
+        {/* Right Pane: Citation & Source Verification (28%, visible on xl+) */}
+        <div className="hidden w-[28%] max-w-[400px] shrink-0 xl:block">
+          <CitationPanel
+            message={qa.activeMessage}
+            activeCitation={qa.activeCitation}
+            documents={vault.documents}
+            apiKey={settings.apiKey}
+          />
+        </div>
+      </div>
+
+      {/* Tablet / Narrow Screen Slide Drawer for Citation Panel */}
+      {citationDrawerOpen && (
+        <div className="no-print fixed inset-0 z-40 flex justify-end bg-slate-900/40 backdrop-blur-[2px] xl:hidden">
+          <div className="h-full w-full max-w-md shadow-2xl">
+            <CitationPanel
+              message={qa.activeMessage}
+              activeCitation={qa.activeCitation}
+              documents={vault.documents}
+              apiKey={settings.apiKey}
+              onCloseDrawer={() => setCitationDrawerOpen(false)}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* A4 Official Print Sheet (visible only when printing / saving PDF) */}
+      <div className="print-only hidden p-4">
+        <h1 className="text-center text-xl font-bold text-slate-900">
+          {settings.schoolName} 학교 규정 · 교육청 공지 업무 근거 확인서
+        </h1>
+        <p className="mt-1 text-center text-xs text-slate-500">
+          출력일시: {new Date().toLocaleString('ko-KR')} · 수록 질의 {printableAnswers.length}건
+        </p>
+
+        {printableAnswers.map((msg, idx) => {
+          const ans = msg.answer!;
+          return (
+            <section
+              key={msg.id}
+              className={`mt-6 border-t-2 border-slate-800 pt-4 ${idx > 0 ? 'print-page-break' : ''}`}
+            >
+              <h2 className="text-base font-bold text-slate-900">
+                {idx + 1}. {msg.question}
+              </h2>
+              <p className="mt-1 text-xs text-slate-600">
+                검증 모드: {getModeKoreanLabel(msg.mode)} | 판정:{' '}
+                <strong>{getVerdictKoreanLabel(ans.verdict)}</strong>
+              </p>
+              <div className="mt-3 rounded border border-slate-300 p-3 text-xs leading-6">
+                {ans.summaryAnswer}
+              </div>
+
+              {ans.conflictDetail && (
+                <div className="mt-2 rounded border border-rose-400 bg-rose-50 p-2.5 text-xs text-rose-900">
+                  <strong>상충 주의:</strong> {ans.conflictDetail}
+                </div>
+              )}
+
+              {ans.schoolRuleRefs.length > 0 && (
+                <div className="mt-3">
+                  <h3 className="text-xs font-bold text-slate-800">■ 우리 학교 규정 근거</h3>
+                  <table className="mt-1 w-full border-collapse text-[11px]">
+                    <thead>
+                      <tr className="bg-slate-100">
+                        <th className="border border-slate-300 px-2 py-1 text-left">문서명</th>
+                        <th className="border border-slate-300 px-2 py-1 text-left">조항</th>
+                        <th className="border border-slate-300 px-2 py-1 text-left">원문 발췌 및 해석</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {ans.schoolRuleRefs.map((r, i) => (
+                        <tr key={i}>
+                          <td className="border border-slate-300 px-2 py-1">{r.docName}</td>
+                          <td className="border border-slate-300 px-2 py-1 font-semibold">
+                            {r.articleRef}
+                          </td>
+                          <td className="border border-slate-300 px-2 py-1">
+                            “{r.exactQuote}” ({r.interpretation})
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {ans.officeNoticeRefs.length > 0 && (
+                <div className="mt-3">
+                  <h3 className="text-xs font-bold text-slate-800">■ 교육청 최신 공지 근거</h3>
+                  <table className="mt-1 w-full border-collapse text-[11px]">
+                    <thead>
+                      <tr className="bg-slate-100">
+                        <th className="border border-slate-300 px-2 py-1 text-left">공지명</th>
+                        <th className="border border-slate-300 px-2 py-1 text-left">시행일</th>
+                        <th className="border border-slate-300 px-2 py-1 text-left">핵심 지침</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {ans.officeNoticeRefs.map((n, i) => (
+                        <tr key={i}>
+                          <td className="border border-slate-300 px-2 py-1">{n.noticeTitle}</td>
+                          <td className="border border-slate-300 px-2 py-1">
+                            {n.effectiveDate || '-'}
+                          </td>
+                          <td className="border border-slate-300 px-2 py-1">
+                            {n.keyChange} — “{n.exactQuote}”
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {ans.actionChecklist.length > 0 && (
+                <div className="mt-3">
+                  <h3 className="text-xs font-bold text-slate-800">■ 실무 처리 체크리스트</h3>
+                  <ul className="mt-1 list-disc space-y-1 pl-5 text-[11px]">
+                    {ans.actionChecklist.map((c) => (
+                      <li key={c.stepOrder}>
+                        <strong>{c.stepOrder}단계:</strong> {c.task}
+                        {c.requiredForm ? ` [서식: ${c.requiredForm}]` : ''}
+                        {c.warningNote ? ` (유의: ${c.warningNote})` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </section>
+          );
+        })}
+      </div>
+
+      {/* API Key Modal */}
+      <ApiKeyModal
+        open={apiModalOpen}
+        settings={settings}
+        onClose={() => setApiModalOpen(false)}
+        onSave={(patch) => {
+          updateSettings(patch);
+          showToast('설정이 브라우저에 저장되었습니다.');
+        }}
+      />
+
+      {/* Toast Notification */}
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="no-print fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-full bg-slate-900 px-4 py-2 text-xs font-semibold text-white shadow-lg"
+        >
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;
