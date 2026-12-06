@@ -1,0 +1,19 @@
+{
+  "name": "우리 학교 규정집 + 교육청 공지 업무 Q&A 도우미",
+  "short_name": "학교규정 Q&A",
+  "description": "학교 규정집(PDF·HWPX·DOCX·XLSX)과 교육청 공지·상위 법령을 교차 검증하고 공문 .hwpx를 즉시 생성하는 교사 업무 도우미",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F4F6FA",
+  "theme_color": "#1E3A8A",
+  "lang": "ko",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='40' fill='%231E3A8A'/%3E%3Cpath d='M48 60C48 54 53 50 59 50H90C97 50 102 55 102 62V138C98 134 93 132 87 132H59C53 132 48 127 48 121V60ZM144 60C144 54 139 50 133 50H102C95 50 90 55 90 62V138C94 134 99 132 105 132H133C139 132 144 127 144 121V60Z' fill='none' stroke='white' stroke-width='11' stroke-linejoin='round'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

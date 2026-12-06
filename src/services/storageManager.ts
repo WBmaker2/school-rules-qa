@@ -2,6 +2,7 @@ import { validateWorkspaceBackup } from '../schemas/qaSchemas';
 import type {
   AppSettings,
   ChatMessage,
+  FaqAnalyticsEvent,
   NoticeSource,
   PresetQuestionItem,
   QaSession,
@@ -20,12 +21,14 @@ const KEYS = {
   MESSAGES_FALLBACK: 'school_rules_qa:messages:v1',
   SESSIONS_FALLBACK: 'school_rules_qa:sessions:v2',
   AUDIT_REPORTS_FALLBACK: 'school_rules_qa:audit_reports:v1',
+  FAQ_ANALYTICS_FALLBACK: 'school_rules_qa:faq_analytics:v1',
+  BRIEFING_CHECKED: 'school_rules_qa:briefing_checked:v1',
   ACTIVE_SESSION_ID: 'school_rules_qa:active_session_id:v2',
   STATS: 'school_rules_qa:stats:v1',
 } as const;
 
 const IDB_NAME = 'school_rules_qa_db';
-const IDB_VERSION = 2;
+const IDB_VERSION = 3;
 const STORE_KV = 'kv_store';
 const STORE_PDF_BLOBS = 'pdf_blobs';
 const STORE_TEXT_DOCS = 'text_docs';
@@ -55,8 +58,13 @@ export const DEFAULT_PRESET_QUESTIONS: PresetQuestionItem[] = [
 export const DEFAULT_SETTINGS: AppSettings = {
   schoolName: '우리 학교',
   apiKey: '',
+  connectionMode: 'byok',
+  schoolProxyUrl: '',
+  schoolAccessCode: '',
+  userRole: 'admin',
   fileSearchStoreName: null,
   enableWebSearchFallback: false,
+  enableNationalLawCheck: false,
   deepVerifyMode: false,
   hwpxApprovalMode: '3col',
   hwpxIncludePageNumbers: true,
@@ -447,6 +455,91 @@ export async function deleteLocalTextDocument(docId: string): Promise<void> {
   }
 }
 
+export async function listAllLocalTextDocuments(): Promise<Array<{ docId: string; text: string }>> {
+  const resultMap = new Map<string, string>(memoryTextDocs);
+  const db = await openDatabase();
+  if (db) {
+    try {
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(STORE_TEXT_DOCS, 'readonly');
+        const req = tx.objectStore(STORE_TEXT_DOCS).openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (cursor) {
+            if (typeof cursor.key === 'string' && typeof cursor.value === 'string') {
+              resultMap.set(cursor.key, cursor.value);
+            }
+            cursor.continue();
+          } else {
+            resolve();
+          }
+        };
+        req.onerror = () => resolve();
+      });
+    } catch {
+      // ignore
+    }
+  }
+  return Array.from(resultMap.entries()).map(([docId, text]) => ({ docId, text }));
+}
+
+export async function loadFaqAnalyticsEvents(): Promise<FaqAnalyticsEvent[]> {
+  const db = await openDatabase();
+  if (db) {
+    try {
+      const stored = await idbGet<FaqAnalyticsEvent[]>(db, 'faq_analytics');
+      if (Array.isArray(stored)) return stored;
+    } catch {
+      // Fallback
+    }
+  }
+  try {
+    return safeJsonParse<FaqAnalyticsEvent[]>(
+      window.localStorage.getItem(KEYS.FAQ_ANALYTICS_FALLBACK),
+      []
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function saveFaqAnalyticsEvents(events: FaqAnalyticsEvent[]): Promise<void> {
+  const trimmed = events.slice(0, 500);
+  const db = await openDatabase();
+  if (db) {
+    try {
+      await idbPut(db, 'faq_analytics', trimmed);
+      return;
+    } catch {
+      // Fallback
+    }
+  }
+  try {
+    window.localStorage.setItem(KEYS.FAQ_ANALYTICS_FALLBACK, JSON.stringify(trimmed));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadBriefingChecked(): Record<string, boolean> {
+  try {
+    return safeJsonParse<Record<string, boolean>>(
+      window.localStorage.getItem(KEYS.BRIEFING_CHECKED),
+      {}
+    );
+  } catch {
+    return {};
+  }
+}
+
+export function saveBriefingChecked(checked: Record<string, boolean>): void {
+  try {
+    window.localStorage.setItem(KEYS.BRIEFING_CHECKED, JSON.stringify(checked));
+  } catch {
+    // ignore
+  }
+}
+
 export async function loadAuditReports(): Promise<RegulationAuditReport[]> {
   const db = await openDatabase();
   if (db) {
@@ -492,9 +585,14 @@ export function buildWorkspaceBackup(params: {
   sessions: QaSession[];
   auditReports: RegulationAuditReport[];
 }): WorkspaceBackupPayload {
-  // Security guarantee: explicitly omit apiKey from settings
-  const { apiKey: _omittedApiKey, ...safeSettings } = params.settings;
+  // Security guarantee: explicitly omit apiKey & schoolAccessCode from settings
+  const {
+    apiKey: _omittedApiKey,
+    schoolAccessCode: _omittedAccessCode,
+    ...safeSettings
+  } = params.settings;
   void _omittedApiKey;
+  void _omittedAccessCode;
 
   return {
     schemaVersion: '1.0',
@@ -518,10 +616,11 @@ export function serializeWorkspaceBackup(payload: WorkspaceBackupPayload): {
   fileName: string;
 } {
   const validated = validateWorkspaceBackup(payload);
-  // Defense-in-depth: guarantee no apiKey field exists anywhere in settings
+  // Defense-in-depth: guarantee no sensitive credentials exist anywhere in settings
   const sanitizedSettings = { ...validated.settings } as Record<string, unknown>;
   delete sanitizedSettings.apiKey;
   delete sanitizedSettings.api_key;
+  delete sanitizedSettings.schoolAccessCode;
   delete sanitizedSettings.token;
 
   const finalPayload: WorkspaceBackupPayload = {
@@ -550,11 +649,13 @@ export function parseWorkspaceBackupJson(rawJson: string): WorkspaceBackupPayloa
     const obj = { ...(parsed as Record<string, unknown>) };
     delete obj.apiKey;
     delete obj.api_key;
+    delete obj.schoolAccessCode;
     delete obj.token;
     if (obj.settings && typeof obj.settings === 'object' && !Array.isArray(obj.settings)) {
       const sObj = { ...(obj.settings as Record<string, unknown>) };
       delete sObj.apiKey;
       delete sObj.api_key;
+      delete sObj.schoolAccessCode;
       delete sObj.token;
       obj.settings = sObj;
     }

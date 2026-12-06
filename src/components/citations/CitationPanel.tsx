@@ -7,6 +7,7 @@ import {
   FileSearch,
   Globe,
   Quote,
+  Scale,
   X,
 } from 'lucide-react';
 import type {
@@ -49,6 +50,7 @@ export function CitationPanel({
   const answer = message?.answer;
   const schoolRefs = answer?.schoolRuleRefs ?? [];
   const noticeRefs = answer?.officeNoticeRefs ?? [];
+  const lawRefs = answer?.nationalLawRefs ?? [];
   const fileCitations = message?.fileCitations ?? [];
   const urlContextResults = message?.urlContextResults ?? [];
 
@@ -253,7 +255,67 @@ export function CitationPanel({
               )}
             </section>
 
-            {/* Section 3: URL Context Retrieval Diagnostics */}
+            {/* Section 3: National Law Refs (3-Tier Hierarchy) */}
+            {lawRefs.length > 0 && (
+              <section className="space-y-2.5">
+                <h3 className="flex items-center gap-1.5 text-xs font-bold text-purple-900">
+                  <Scale className="h-3.5 w-3.5 text-purple-700" />
+                  최상위 국가법령 근거 ({lawRefs.length})
+                </h3>
+                {lawRefs.map((ref, idx) => {
+                  const isHighlighted =
+                    activeCitation?.messageId === message.id &&
+                    activeCitation.kind === 'law' &&
+                    activeCitation.index === idx;
+                  return (
+                    <div
+                      key={`law-${idx}`}
+                      ref={(el) => {
+                        cardRefs.current[`law-${idx}`] = el;
+                      }}
+                      data-testid={`citation-law-card-${idx + 1}`}
+                      data-highlighted={isHighlighted ? 'true' : 'false'}
+                      className={`rounded-xl border p-3 transition ${
+                        isHighlighted
+                          ? 'citation-highlight-pulse border-purple-500 bg-purple-50/70 ring-2 ring-purple-200'
+                          : 'border-purple-200/80 bg-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-bold text-purple-900">
+                          [법령{idx + 1}] {ref.articleRef}
+                        </span>
+                        {ref.effectiveDate && (
+                          <span className="text-[10px] font-semibold text-slate-400">
+                            시행: {ref.effectiveDate}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1.5 text-xs font-bold text-slate-900">{ref.lawName}</div>
+                      {ref.url && /^https?:\/\//i.test(ref.url) && (
+                        <a
+                          href={ref.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-purple-700 hover:underline"
+                        >
+                          <span>국가법령정보센터 원문 보기</span>
+                          <ExternalLink className="h-3 w-3 shrink-0" />
+                        </a>
+                      )}
+                      <blockquote className="mt-2 rounded-lg border-l-2 border-purple-400 bg-slate-50 px-2.5 py-2 text-[11px] leading-relaxed text-slate-700">
+                        “{ref.exactQuote}”
+                      </blockquote>
+                      <p className="mt-2 rounded-lg bg-purple-50/70 px-2.5 py-1.5 text-[11px] font-medium text-purple-950">
+                        <strong>계층 우선순위:</strong> {ref.hierarchyNote}
+                      </p>
+                    </div>
+                  );
+                })}
+              </section>
+            )}
+
+            {/* Section 4: URL Context Retrieval Diagnostics */}
             {urlContextResults.length > 0 && (
               <section className="space-y-1.5 border-t border-slate-100 pt-3">
                 <h4 className="text-[11px] font-bold text-slate-600">URL 수집 상태 진단</h4>

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveCitationSelection,
   AppSettings,
   ChatMessage,
+  FaqAnalyticsEvent,
   NoticeSource,
   PipelineStepState,
   QaSession,
@@ -10,10 +11,13 @@ import type {
   SessionCategory,
   UrlContextCheckResult,
 } from '../types/rulesQa';
+import { createAnonymousFaqEvent, reportFaqEventToSchoolProxy } from '../services/faqAnalyticsService';
 import { formatGeminiError } from '../services/gemini/geminiClient';
+import { hasActiveAiCredential } from '../services/gemini/proxyTransport';
 import {
   determineQaMode,
   executeQaPipeline,
+  isAbortError,
   runDemoQaPipeline,
 } from '../services/gemini/qaOrchestrator';
 import {
@@ -31,6 +35,7 @@ export interface UseQaChatParams {
   documents: RegulationDocument[];
   notices: NoticeSource[];
   onApplyUrlResults: (results: UrlContextCheckResult[]) => void;
+  onRecordFaqEvent?: (event: FaqAnalyticsEvent) => void;
 }
 
 export function useQaChat({
@@ -38,6 +43,7 @@ export function useQaChat({
   documents,
   notices,
   onApplyUrlResults,
+  onRecordFaqEvent,
 }: UseQaChatParams) {
   const [sessions, setSessions] = useState<QaSession[]>(() => [
     createNewSession('기본 업무 상담', '전체'),
@@ -47,6 +53,7 @@ export function useQaChat({
   const [sessionSearchQuery, setSessionSearchQuery] = useState('');
 
   const [isRunning, setIsRunning] = useState(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const [pipelineState, setPipelineState] = useState<PipelineStepState>({
     stage: 'idle',
     mode: 'school_only',
@@ -244,7 +251,10 @@ export function useQaChat({
       setIsRunning(true);
       setActiveCitation(null);
 
-      const useDemo = forceDemo || !settings.apiKey.trim();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      const useDemo = forceDemo || !hasActiveAiCredential(settings);
 
       try {
         const selectedNotices = notices.filter((n) => n.selected);
@@ -253,8 +263,10 @@ export function useQaChat({
               question: trimmed,
               mode,
               deepVerifyMode: settings.deepVerifyMode,
+              enableNationalLawCheck: settings.enableNationalLawCheck,
               hasFallbackAttachment: selectedNotices.some((n) => Boolean(n.fallbackAttachment)),
               noticeUrls: selectedNotices.map((n) => n.url).filter(Boolean),
+              signal: controller.signal,
               onProgress: setPipelineState,
             })
           : await executeQaPipeline({
@@ -267,12 +279,23 @@ export function useQaChat({
               previousInteractionId: activeSession.stats.lastInteractionId,
               deepVerifyMode: settings.deepVerifyMode,
               enableWebSearchFallback: settings.enableWebSearchFallback,
+              enableNationalLawCheck: settings.enableNationalLawCheck,
+              signal: controller.signal,
               onProgress: setPipelineState,
             });
 
         if (result.urlContextResults.length > 0) {
           onApplyUrlResults(result.urlContextResults);
         }
+
+        // Record anonymous FAQ analytics (PII-sanitized)
+        const faqEvent = createAnonymousFaqEvent({
+          question: trimmed,
+          verdict: result.answer.verdict,
+          mode: result.mode,
+        });
+        onRecordFaqEvent?.(faqEvent);
+        void reportFaqEventToSchoolProxy(faqEvent);
 
         const assistantId = `msg-ai-${Date.now()}`;
         const assistantMessage: ChatMessage = {
@@ -318,6 +341,14 @@ export function useQaChat({
         );
         setActiveMessageId(assistantId);
       } catch (error) {
+        if (isAbortError(error)) {
+          setPipelineState({
+            stage: 'idle',
+            mode,
+            message: '질의 실행이 중지되었습니다.',
+          });
+          return;
+        }
         const errMessage = formatGeminiError(error);
         const errorMsgId = `msg-err-${Date.now()}`;
         setPipelineState({
@@ -349,6 +380,9 @@ export function useQaChat({
         );
         setActiveMessageId(errorMsgId);
       } finally {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
         setIsRunning(false);
       }
     },
@@ -357,13 +391,96 @@ export function useQaChat({
       documents,
       notices,
       isRunning,
-      settings.apiKey,
-      settings.schoolName,
-      settings.fileSearchStoreName,
-      settings.deepVerifyMode,
-      settings.enableWebSearchFallback,
+      settings,
       onApplyUrlResults,
+      onRecordFaqEvent,
     ]
+  );
+
+  const cancelActiveRequest = useCallback(() => {
+    abortControllerRef.current?.abort();
+  }, []);
+
+  const deleteMessagePair = useCallback(
+    (messageId: string) => {
+      if (!activeSession || isRunning) return;
+      const targetSessionId = activeSession.id;
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== targetSessionId) return s;
+          const idx = s.messages.findIndex((m) => m.id === messageId);
+          if (idx === -1) return s;
+          const target = s.messages[idx];
+          const toRemove = new Set<string>([messageId]);
+          if (target.role === 'assistant' && idx > 0 && s.messages[idx - 1].role === 'user') {
+            toRemove.add(s.messages[idx - 1].id);
+          } else if (
+            target.role === 'user' &&
+            idx + 1 < s.messages.length &&
+            s.messages[idx + 1].role === 'assistant'
+          ) {
+            toRemove.add(s.messages[idx + 1].id);
+          }
+          return {
+            ...s,
+            updatedAt: new Date().toISOString(),
+            messages: s.messages.filter((m) => !toRemove.has(m.id)),
+          };
+        })
+      );
+      setActiveCitation(null);
+    },
+    [activeSession, isRunning]
+  );
+
+  const regenerateAnswer = useCallback(
+    async (assistantMessageId: string) => {
+      if (!activeSession || isRunning) return;
+      const idx = activeSession.messages.findIndex((m) => m.id === assistantMessageId);
+      if (idx === -1) return;
+      const targetMsg = activeSession.messages[idx];
+      const questionText = targetMsg.question;
+      // Remove the target user+assistant turn (and any subsequent messages) before re-asking
+      const cutIndex =
+        idx > 0 && activeSession.messages[idx - 1].role === 'user' ? idx - 1 : idx;
+      const targetSessionId = activeSession.id;
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === targetSessionId
+            ? {
+                ...s,
+                updatedAt: new Date().toISOString(),
+                messages: s.messages.slice(0, cutIndex),
+              }
+            : s
+        )
+      );
+      await askQuestion(questionText);
+    },
+    [activeSession, isRunning, askQuestion]
+  );
+
+  const editAndResendQuestion = useCallback(
+    async (userMessageId: string, newQuestionText: string) => {
+      const trimmed = newQuestionText.trim();
+      if (!activeSession || isRunning || !trimmed) return;
+      const idx = activeSession.messages.findIndex((m) => m.id === userMessageId);
+      if (idx === -1) return;
+      const targetSessionId = activeSession.id;
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === targetSessionId
+            ? {
+                ...s,
+                updatedAt: new Date().toISOString(),
+                messages: s.messages.slice(0, idx),
+              }
+            : s
+        )
+      );
+      await askQuestion(trimmed);
+    },
+    [activeSession, isRunning, askQuestion]
   );
 
   const toggleChecklistStep = useCallback(
@@ -439,6 +556,10 @@ export function useQaChat({
     setActiveMessageId,
     selectCitation,
     askQuestion,
+    cancelActiveRequest,
+    regenerateAnswer,
+    editAndResendQuestion,
+    deleteMessagePair,
     toggleChecklistStep,
   };
 }

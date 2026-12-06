@@ -5,6 +5,7 @@ import {
 import type { ChatMessage, RevisionDraft } from '../../types/rulesQa';
 import { extractInteractionOutputText } from './citationParser';
 import { createGeminiClient, delayMs, GEMINI_MODEL, withRateLimitRetry } from './geminiClient';
+import { isSchoolProxyActive } from './proxyTransport';
 
 export function buildDemoRevisionDraft(
   message: ChatMessage,
@@ -72,7 +73,7 @@ export async function generateRevisionDraft(params: {
   schoolName: string;
   message: ChatMessage;
 }): Promise<RevisionDraft> {
-  if (!params.apiKey.trim() || params.message.isDemoResponse) {
+  if ((!params.apiKey.trim() && !isSchoolProxyActive()) || params.message.isDemoResponse) {
     await delayMs(320);
     return buildDemoRevisionDraft(params.message, params.schoolName);
   }

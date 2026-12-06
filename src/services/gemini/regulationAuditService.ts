@@ -19,6 +19,7 @@ import {
   sumUsageMetrics,
   withRateLimitRetry,
 } from './geminiClient';
+import { isSchoolProxyActive } from './proxyTransport';
 import {
   buildFileSearchMetadataFilter,
   runStreamedInteraction,
@@ -163,7 +164,7 @@ export async function executeRegulationAudit(
   const activeDocs = params.allDocuments.filter((d) => d.selected && d.status === 'ready');
   const activeNotices = params.selectedNotices.filter((n) => n.selected);
 
-  if (!params.apiKey.trim()) {
+  if (!params.apiKey.trim() && !isSchoolProxyActive()) {
     return runDemoRegulationAudit({
       schoolName: params.schoolName,
       allDocuments: params.allDocuments,

@@ -29,6 +29,10 @@ import {
   sumUsageMetrics,
   withRateLimitRetry,
 } from './geminiClient';
+import {
+  buildDemoNationalLawRefs,
+  fetchNationalLawContext,
+} from '../law/nationalLawService';
 import { analyzeOfficeNoticeUrls } from './urlContextService';
 
 export interface QaExecutionParams {
@@ -41,6 +45,8 @@ export interface QaExecutionParams {
   previousInteractionId: string | null;
   deepVerifyMode: boolean;
   enableWebSearchFallback: boolean;
+  enableNationalLawCheck?: boolean;
+  signal?: AbortSignal;
   onProgress?: (state: PipelineStepState) => void;
 }
 
@@ -221,6 +227,18 @@ ${excerpt}`;
     .join('\n\n---\n\n');
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const err = new Error('사용자가 질의 실행을 중지했습니다.');
+    err.name = 'AbortError';
+    throw err;
+  }
+}
+
+export function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError';
+}
+
 function buildCrossCheckPrompt(params: {
   schoolName: string;
   userQuestion: string;
@@ -230,6 +248,7 @@ function buildCrossCheckPrompt(params: {
   officeCitations: UrlCitationItem[];
   fallbackAttachmentsText: string;
   failedUrls: UrlContextCheckResult[];
+  nationalLawText?: string;
 }): string {
   const ruleJson = JSON.stringify(params.schoolRuleData, null, 2);
   const schoolCiteList =
@@ -261,8 +280,12 @@ function buildCrossCheckPrompt(params: {
 1. 제공된 근거에 없는 조항 번호(제○조 제○항)나 수치(일수, 인정점 비율 등)를 절대 추측하거나 창작하지 마세요.
 2. 근거가 부족하거나 찾을 수 없으면 verdict를 "INSUFFICIENT_DATA", confidenceLevel을 "UNVERIFIED"로 설정하고 솔직하게 안내하세요.
 3. 학교 규정과 교육청 최신 공지가 일치하면 "MATCH", 교육청 최신 공지가 기존 학교 규정을 보완·우선 적용해야 하면 "NOTICE_SUPERSEDES", 두 기준이 직접 상충해 학교 규정 개정이 필요하면 "CONFLICT_REVIEW_NEEDED"로 판정하세요.
-4. summaryAnswer는 신규 교사가 바로 이해할 수 있게 3~5줄로 핵심 결론을 쓰고, 근거를 인용할 때 반드시 인라인 각주 표기 [규정1], [규정2], [공지1], [공지2]를 포함하세요.
-5. actionChecklist에는 담당 교사가 바로 실행할 나이스(NEIS) 결재·증빙·협의 절차를 순서대로 구체적으로 제시하세요.
+4. summaryAnswer는 신규 교사가 바로 이해할 수 있게 3~5줄로 핵심 결론을 쓰고, 근거를 인용할 때 반드시 인라인 각주 표기 [규정1], [규정2], [공지1], [공지2]${params.nationalLawText ? ', [법령1]' : ''}를 포함하세요.
+5. actionChecklist에는 담당 교사가 바로 실행할 나이스(NEIS) 결재·증빙·협의 절차를 순서대로 구체적으로 제시하세요.${
+    params.nationalLawText
+      ? '\n6. [상위 국가법령 근거]가 제공되었으므로 "상위 법령 > 시도교육청 공지 > 우리 학교 규정" 3단 법령 계층 우선순위에 따라 nationalLawRefs를 채워 주세요.'
+      : ''
+  }
 
 [교사 질문]
 ${params.userQuestion}
@@ -280,7 +303,11 @@ ${params.officeNoticeText || '(URL 분석 결과 없음)'}
 ${urlCiteList}${failedNote}
 
 [3. 사용자가 직접 붙여넣기/첨부한 공지 본문 (폴백 자료)]
-${params.fallbackAttachmentsText || '(없음)'}`;
+${params.fallbackAttachmentsText || '(없음)'}${
+    params.nationalLawText
+      ? `\n\n[4. 최상위 국가법령 근거 (Branch C — law.go.kr 3단 계층)]\n${params.nationalLawText}`
+      : ''
+  }`;
 }
 
 export interface StreamedInteractionResult {
@@ -297,8 +324,10 @@ export interface StreamedInteractionResult {
 export async function runStreamedInteraction(params: {
   ai: ReturnType<typeof createGeminiClient>;
   request: Record<string, unknown>;
+  signal?: AbortSignal;
   onThoughtDelta?: (accumulatedThought: string) => void;
 }): Promise<StreamedInteractionResult> {
+  throwIfAborted(params.signal);
   const createInteraction = params.ai.interactions.create.bind(
     params.ai.interactions
   ) as unknown as (req: Record<string, unknown>) => Promise<unknown>;
@@ -314,6 +343,7 @@ export async function runStreamedInteraction(params: {
     let completedInteraction: unknown = null;
 
     for await (const rawEvent of stream) {
+      throwIfAborted(params.signal);
       const event = rawEvent as {
         event_type?: string;
         delta?: {
@@ -350,13 +380,15 @@ export async function runStreamedInteraction(params: {
       };
     }
   } catch (error) {
-    if (isRateLimitError(error)) {
+    if (isAbortError(error) || isRateLimitError(error)) {
       throw error;
     }
     // Fall back to unary call below
   }
 
+  throwIfAborted(params.signal);
   const unary = await createInteraction(params.request);
+  throwIfAborted(params.signal);
 
   return {
     interaction: unary,
@@ -401,6 +433,7 @@ export async function executeQaPipeline(params: QaExecutionParams): Promise<QaEx
     const { result: streamed, retried } = await withRateLimitRetry(() =>
       runStreamedInteraction({
         ai,
+        signal: params.signal,
         request: {
           model: GEMINI_MODEL,
           previous_interaction_id: params.previousInteractionId ?? undefined,
@@ -492,6 +525,7 @@ ${params.question}
     const { result: streamed, retried } = await withRateLimitRetry(() =>
       runStreamedInteraction({
         ai,
+        signal: params.signal,
         request: {
           model: GEMINI_MODEL,
           previous_interaction_id: params.previousInteractionId ?? undefined,
@@ -613,19 +647,42 @@ ${categoryHint}
     });
   };
 
+  const runBranchC = async () => {
+    if (!params.enableNationalLawCheck) {
+      return {
+        summaryText: '',
+        sourceKind: 'catalog_fallback' as const,
+        usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0, thoughtTokens: 0, totalTokens: 0 },
+      };
+    }
+    return fetchNationalLawContext({
+      apiKey: params.apiKey,
+      question: params.question,
+    });
+  };
+
+  throwIfAborted(params.signal);
   params.onProgress?.({
     stage: 'branch_parallel',
     mode,
-    message: 'Branch A(학교 규정)와 Branch B(교육청 공지)를 병렬 수집 중입니다...',
+    message: params.enableNationalLawCheck
+      ? 'Branch A(학교 규정) · Branch B(교육청 공지) · Branch C(상위 국가법령) 3단 병렬 수집 중...'
+      : 'Branch A(학교 규정)와 Branch B(교육청 공지)를 병렬 수집 중입니다...',
   });
 
   let branchAResult: Awaited<ReturnType<typeof runBranchA>>;
   let branchBResult: Awaited<ReturnType<typeof runBranchB>>;
+  let branchCResult: Awaited<ReturnType<typeof runBranchC>>;
   let rateLimitFallbackUsed = false;
 
   try {
-    [branchAResult, branchBResult] = await Promise.all([runBranchA(), runBranchB()]);
+    [branchAResult, branchBResult, branchCResult] = await Promise.all([
+      runBranchA(),
+      runBranchB(),
+      runBranchC(),
+    ]);
   } catch (error) {
+    if (isAbortError(error)) throw error;
     if (isRateLimitError(error)) {
       rateLimitFallbackUsed = true;
       params.onProgress?.({
@@ -635,20 +692,26 @@ ${categoryHint}
         rateLimitFallbackUsed: true,
       });
       await delayMs(2000);
+      throwIfAborted(params.signal);
       const aRetry = await withRateLimitRetry(runBranchA, [2000, 5000]);
       branchAResult = aRetry.result;
       await delayMs(2000);
+      throwIfAborted(params.signal);
       const bRetry = await withRateLimitRetry(runBranchB, [2000, 5000]);
       branchBResult = bRetry.result;
+      branchCResult = await runBranchC();
     } else {
       throw error;
     }
   }
 
+  throwIfAborted(params.signal);
   params.onProgress?.({
     stage: 'merging',
     mode,
-    message: `수집된 규정 조항과 교육청 공지를 실시간 교차 대조 중입니다 (${finalThinkingLevel})...`,
+    message: params.enableNationalLawCheck
+      ? `상위 법령 → 교육청 공지 → 학교 규정 3단 계층 교차 대조 중 (${finalThinkingLevel})...`
+      : `수집된 규정 조항과 교육청 공지를 실시간 교차 대조 중입니다 (${finalThinkingLevel})...`,
     rateLimitFallbackUsed,
     streamingActive: true,
   });
@@ -662,11 +725,13 @@ ${categoryHint}
     officeCitations: branchBResult.urlCitations,
     fallbackAttachmentsText,
     failedUrls: branchBResult.failedUrls,
+    nationalLawText: branchCResult.summaryText || undefined,
   });
 
   const { result: streamedMerge, retried: mergeRetried } = await withRateLimitRetry(() =>
     runStreamedInteraction({
       ai,
+      signal: params.signal,
       request: {
         model: GEMINI_MODEL,
         previous_interaction_id: params.previousInteractionId ?? undefined,
@@ -696,7 +761,12 @@ ${categoryHint}
 
   const answer = parseCrossCheckAnswer(streamedMerge.outputText);
   const mergeUsage = extractUsageMetrics(streamedMerge.interaction);
-  const totalUsage = sumUsageMetrics([branchAResult.usage, branchBResult.usage, mergeUsage]);
+  const totalUsage = sumUsageMetrics([
+    branchAResult.usage,
+    branchBResult.usage,
+    branchCResult.usage,
+    mergeUsage,
+  ]);
   const interactionId = (streamedMerge.interaction as { id?: string } | null)?.id;
 
   params.onProgress?.({
@@ -728,10 +798,13 @@ export async function runDemoQaPipeline(params: {
   question: string;
   mode: QaMode;
   deepVerifyMode: boolean;
+  enableNationalLawCheck?: boolean;
   hasFallbackAttachment: boolean;
   noticeUrls: string[];
+  signal?: AbortSignal;
   onProgress?: (state: PipelineStepState) => void;
 }): Promise<QaExecutionResult> {
+  throwIfAborted(params.signal);
   const thinkingLevel: 'medium' | 'high' = params.deepVerifyMode ? 'high' : 'medium';
   let finalThoughtSummary = '';
 
@@ -739,10 +812,13 @@ export async function runDemoQaPipeline(params: {
     params.onProgress?.({
       stage: 'branch_parallel',
       mode: params.mode,
-      message: '[체험 모드] Branch A(학교 규정집) · Branch B(경북교육청 공지) 병렬 분석 중...',
+      message: params.enableNationalLawCheck
+        ? '[체험 모드] 학교 규정 · 교육청 공지 · 상위 국가법령(law.go.kr) 3단 병렬 분석 중...'
+        : '[체험 모드] Branch A(학교 규정집) · Branch B(경북교육청 공지) 병렬 분석 중...',
       streamingActive: true,
     });
     await delayMs(260);
+    throwIfAborted(params.signal);
     finalThoughtSummary =
       '우리 학교 규정집 제14조(일반 병결 80%)와 경상북도교육청 최신 학업성적관리 시행지침(법정감염병 등교중지 100%)의 예외 조건 차이를 대조하고 있습니다.';
     params.onProgress?.({
@@ -945,6 +1021,15 @@ export async function runDemoQaPipeline(params: {
     };
   }
 
+  if (params.enableNationalLawCheck) {
+    const lawRefs = buildDemoNationalLawRefs(q);
+    answer.nationalLawRefs = lawRefs;
+    if (!answer.summaryAnswer.includes('[법령1]') && lawRefs.length > 0) {
+      answer.summaryAnswer = `${answer.summaryAnswer} 최상위 법령(${lawRefs[0].lawName}) 기준으로도 상위 법령 우선 원칙을 확인했습니다 [법령1].`;
+    }
+  }
+
+  throwIfAborted(params.signal);
   params.onProgress?.({
     stage: 'done',
     mode: params.mode,

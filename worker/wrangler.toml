@@ -1,0 +1,21 @@
+name = "school-rules-qa-proxy"
+main = "src/index.ts"
+compatibility_date = "2026-03-01"
+
+[vars]
+SCHOOL_NAME = "우리 학교"
+ALLOWED_ORIGINS = "https://wbmaker2.github.io,http://localhost:5173"
+DEFAULT_STORE_NAME = ""
+
+# Optional KV namespace for anonymous TOP FAQ analytics
+# Create via: npx wrangler kv namespace create FAQ_ANALYTICS_KV
+# [[kv_namespaces]]
+# binding = "FAQ_ANALYTICS_KV"
+# id = "YOUR_KV_NAMESPACE_ID"
+
+# Required Secrets (set via `npx wrangler secret put <NAME>`):
+# - GEMINI_API_KEY
+# - ADMIN_ACCESS_CODE
+# - TEACHER_ACCESS_CODE
+# Optional Secret (for official law.go.kr DRF Open API):
+# - LAW_OC_ID

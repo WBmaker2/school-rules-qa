@@ -2,8 +2,12 @@ import { z } from 'zod';
 import type {
   AuditFindingItem,
   BranchASchoolRuleExtract,
+  CommitteePacketDraft,
   CrossCheckAnswer,
+  NoticeLetterDraft,
   RegulationAuditReport,
+  RegulationDiffItem,
+  RegulationVersionDiffReport,
   RevisionDraft,
   SchoolOnboardingPack,
   WorkspaceBackupPayload,
@@ -55,6 +59,19 @@ export const CrossCheckAnswerZod = z.object({
         keyChange: z.string(),
       })
     )
+    .default([]),
+  nationalLawRefs: z
+    .array(
+      z.object({
+        lawName: z.string(),
+        articleRef: z.string(),
+        effectiveDate: z.string().nullable().optional(),
+        exactQuote: z.string(),
+        hierarchyNote: z.string(),
+        url: z.string().optional(),
+      })
+    )
+    .optional()
     .default([]),
   conflictDetail: z.string().nullable().default(null),
   actionChecklist: z
@@ -141,8 +158,12 @@ export const WorkspaceBackupZod = z.object({
   settings: z
     .object({
       schoolName: z.string().default('우리 학교'),
+      connectionMode: z.enum(['byok', 'school_proxy']).default('byok'),
+      schoolProxyUrl: z.string().default(''),
+      userRole: z.enum(['admin', 'teacher']).default('admin'),
       fileSearchStoreName: z.string().nullable().default(null),
       enableWebSearchFallback: z.boolean().default(false),
+      enableNationalLawCheck: z.boolean().default(false),
       deepVerifyMode: z.boolean().default(false),
       hwpxApprovalMode: z.enum(['none', '3col', '4col']).default('3col'),
       hwpxIncludePageNumbers: z.boolean().default(true),
@@ -160,6 +181,62 @@ export const WorkspaceBackupZod = z.object({
   documentsMeta: z.array(z.any()).default([]),
   sessions: z.array(z.any()).default([]),
   auditReports: z.array(z.any()).default([]),
+});
+
+export const RegulationVersionDiffRawZod = z.object({
+  overallSummary: z.string().default('전·후 학년도 규정집 변경 사항 비교 요약입니다.'),
+  items: z
+    .array(
+      z.object({
+        id: z.string().optional(),
+        changeType: z.enum(['ADDED', 'MODIFIED', 'REMOVED']),
+        articleRef: z.string().default('조항 미상'),
+        oldClause: z.string().default(''),
+        newClause: z.string().default(''),
+        changeSummary: z.string().default(''),
+        impactNote: z.string().default(''),
+      })
+    )
+    .default([]),
+});
+
+export const CommitteePacketRawZod = z.object({
+  agendaNumber: z.string().default('제2026-1호'),
+  committeeName: z.string().default('학업성적관리위원회'),
+  title: z.string().default('학교 규정 일부개정(안) 심의'),
+  meetingDate: z.string().default('2026년 3월 중'),
+  meetingPlace: z.string().default('본교 회의실'),
+  proposalReason: z.string().default('교육청 최신 지침 반영을 위한 규정 정비'),
+  keyPoints: z.array(z.string()).default([]),
+  resolutionText: z.string().default('원안대로 심의·의결함.'),
+  minutesSummary: z.string().default('안건 취지 설명 후 위원 전원 찬성으로 원안 가결함.'),
+  memberRoles: z.array(z.string()).default(['위원장(교감)', '간사(교무부장)', '위원', '위원', '위원']),
+});
+
+export const NoticeLetterRawZod = z.object({
+  issueNumber: z.string().default('제2026-1호'),
+  title: z.string().default('2026학년도 학교 규정 개정 안내'),
+  recipientLabel: z.string().default('학부모님께'),
+  greeting: z.string().default('항상 본교 교육 활동에 관심과 성원을 보내주시는 학부모님께 감사드립니다.'),
+  effectiveDate: z.string().default('2026년 3월 1일'),
+  highlights: z
+    .array(
+      z.object({
+        heading: z.string(),
+        detail: z.string(),
+      })
+    )
+    .default([]),
+  qaItems: z
+    .array(
+      z.object({
+        question: z.string(),
+        answer: z.string(),
+      })
+    )
+    .default([]),
+  contactDepartment: z.string().default('교무기획부'),
+  closingNote: z.string().default('자세한 사항은 학교 홈페이지 규정집 또는 담당 부서로 문의해 주시기 바랍니다.'),
 });
 
 export const schoolRuleExtractJsonSchema = {
@@ -256,6 +333,23 @@ export const crossCheckAnswerJsonSchema = {
           effectiveDate: { type: ['string', 'null'] },
           exactQuote: { type: 'string' },
           keyChange: { type: 'string' },
+        },
+      },
+    },
+    nationalLawRefs: {
+      type: 'array',
+      description: '상위 국가법령 근거 목록 (3단 법령 검증 시 작성, 없으면 빈 배열)',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['lawName', 'articleRef', 'effectiveDate', 'exactQuote', 'hierarchyNote'],
+        properties: {
+          lawName: { type: 'string' },
+          articleRef: { type: 'string' },
+          effectiveDate: { type: ['string', 'null'] },
+          exactQuote: { type: 'string' },
+          hierarchyNote: { type: 'string' },
+          url: { type: 'string' },
         },
       },
     },
@@ -522,6 +616,205 @@ export function parseRegulationAuditReport(params: {
 
 export function validateOnboardingPack(raw: unknown): SchoolOnboardingPack {
   return SchoolOnboardingPackZod.parse(raw);
+}
+
+export const regulationVersionDiffJsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['overallSummary', 'items'],
+  properties: {
+    overallSummary: { type: 'string', description: '전입·복직 교사용 학년도 간 규정 변화 2~3문장 총평' },
+    items: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['changeType', 'articleRef', 'oldClause', 'newClause', 'changeSummary', 'impactNote'],
+        properties: {
+          changeType: { type: 'string', enum: ['ADDED', 'MODIFIED', 'REMOVED'] },
+          articleRef: { type: 'string' },
+          oldClause: { type: 'string' },
+          newClause: { type: 'string' },
+          changeSummary: { type: 'string' },
+          impactNote: { type: 'string' },
+        },
+      },
+    },
+  },
+} as const;
+
+export const committeePacketJsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'agendaNumber',
+    'committeeName',
+    'title',
+    'meetingDate',
+    'meetingPlace',
+    'proposalReason',
+    'keyPoints',
+    'resolutionText',
+    'minutesSummary',
+    'memberRoles',
+  ],
+  properties: {
+    agendaNumber: { type: 'string' },
+    committeeName: { type: 'string' },
+    title: { type: 'string' },
+    meetingDate: { type: 'string' },
+    meetingPlace: { type: 'string' },
+    proposalReason: { type: 'string' },
+    keyPoints: { type: 'array', items: { type: 'string' } },
+    resolutionText: { type: 'string' },
+    minutesSummary: { type: 'string' },
+    memberRoles: { type: 'array', items: { type: 'string' } },
+  },
+} as const;
+
+export const noticeLetterJsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'issueNumber',
+    'title',
+    'recipientLabel',
+    'greeting',
+    'effectiveDate',
+    'highlights',
+    'qaItems',
+    'contactDepartment',
+    'closingNote',
+  ],
+  properties: {
+    issueNumber: { type: 'string' },
+    title: { type: 'string' },
+    recipientLabel: { type: 'string' },
+    greeting: { type: 'string' },
+    effectiveDate: { type: 'string' },
+    highlights: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['heading', 'detail'],
+        properties: {
+          heading: { type: 'string' },
+          detail: { type: 'string' },
+        },
+      },
+    },
+    qaItems: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['question', 'answer'],
+        properties: {
+          question: { type: 'string' },
+          answer: { type: 'string' },
+        },
+      },
+    },
+    contactDepartment: { type: 'string' },
+    closingNote: { type: 'string' },
+  },
+} as const;
+
+export function parseRegulationVersionDiff(params: {
+  rawText: string;
+  schoolName: string;
+  oldDocName: string;
+  newDocName: string;
+  isDemo?: boolean;
+}): RegulationVersionDiffReport {
+  const now = new Date().toISOString();
+  const id = `diff-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  try {
+    const parsed = extractJsonObject(params.rawText);
+    const result = RegulationVersionDiffRawZod.safeParse(parsed);
+    if (result.success) {
+      const items: RegulationDiffItem[] = result.data.items.map((item, idx) => ({
+        ...item,
+        id: item.id || `diff-item-${idx + 1}`,
+      }));
+      return {
+        id,
+        schoolName: params.schoolName,
+        oldDocName: params.oldDocName,
+        newDocName: params.newDocName,
+        createdAt: now,
+        overallSummary: result.data.overallSummary,
+        items,
+        isDemo: params.isDemo,
+      };
+    }
+  } catch {
+    // fallback
+  }
+  return {
+    id,
+    schoolName: params.schoolName,
+    oldDocName: params.oldDocName,
+    newDocName: params.newDocName,
+    createdAt: now,
+    overallSummary: params.rawText.trim().slice(0, 300) || '규정집 비교 결과를 구조화하지 못했습니다.',
+    items: [],
+    isDemo: params.isDemo,
+  };
+}
+
+export function parseCommitteePacketDraft(
+  rawText: string,
+  isDemo = false
+): CommitteePacketDraft {
+  try {
+    const parsed = extractJsonObject(rawText);
+    const result = CommitteePacketRawZod.safeParse(parsed);
+    if (result.success) {
+      return {
+        docType: 'committee_agenda',
+        ...result.data,
+        generatedAt: new Date().toISOString(),
+        isDemo,
+      };
+    }
+  } catch {
+    // fallback
+  }
+  return {
+    docType: 'committee_agenda',
+    ...CommitteePacketRawZod.parse({}),
+    generatedAt: new Date().toISOString(),
+    isDemo,
+  };
+}
+
+export function parseNoticeLetterDraft(
+  rawText: string,
+  docType: 'parent_letter' | 'staff_notice',
+  isDemo = false
+): NoticeLetterDraft {
+  try {
+    const parsed = extractJsonObject(rawText);
+    const result = NoticeLetterRawZod.safeParse(parsed);
+    if (result.success) {
+      return {
+        docType,
+        ...result.data,
+        generatedAt: new Date().toISOString(),
+        isDemo,
+      };
+    }
+  } catch {
+    // fallback
+  }
+  return {
+    docType,
+    ...NoticeLetterRawZod.parse({}),
+    generatedAt: new Date().toISOString(),
+    isDemo,
+  };
 }
 
 export function validateWorkspaceBackup(raw: unknown): WorkspaceBackupPayload {

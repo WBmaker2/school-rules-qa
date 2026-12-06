@@ -1,36 +1,61 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveCitationSelection,
+  AdminDocType,
   AppSettings,
   ChatMessage,
+  FaqAnalyticsEvent,
   HwpxExportOptions,
   NoticeFallbackAttachment,
   NoticeSource,
   PresetQuestionItem,
   RegulationAuditReport,
+  RegulationVersionDiffReport,
   RevisionDraft,
   SchoolOnboardingPack,
   UrlContextCheckResult,
   WorkspaceBackupPayload,
 } from './types/rulesQa';
+import { AdminDocStudioModal } from './components/AdminDocStudioModal';
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { AuditDashboardModal } from './components/AuditDashboardModal';
 import { ChatWorkspace } from './components/chat/ChatWorkspace';
 import { CitationPanel } from './components/citations/CitationPanel';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
+import {
+  FilePiiReviewModal,
+  type FilePiiDecision,
+  type FilePiiReviewRequest,
+} from './components/FilePiiReviewModal';
 import { HeaderBar } from './components/HeaderBar';
+import { HwpConvertGuideModal } from './components/HwpConvertGuideModal';
 import { OnboardingPackModal } from './components/OnboardingPackModal';
+import { RegulationDiffModal } from './components/RegulationDiffModal';
 import { RevisionDraftModal } from './components/RevisionDraftModal';
+import { SchoolAnalyticsModal } from './components/SchoolAnalyticsModal';
 import { NoticeSourcePanel } from './components/vault/NoticeSourcePanel';
 import { RegulationVaultPanel } from './components/vault/RegulationVaultPanel';
 import { useQaChat } from './hooks/useQaChat';
 import { useRegulationVault } from './hooks/useRegulationVault';
+import { generateAdminDocumentDraft } from './services/gemini/adminDocGeneratorService';
 import { formatGeminiError } from './services/gemini/geminiClient';
+import {
+  canManageVaultDocuments,
+  hasActiveAiCredential,
+  setActiveProxyConfigFromSettings,
+} from './services/gemini/proxyTransport';
 import {
   buildRevisionDraftFromAuditFindings,
   executeRegulationAudit,
   type AuditProgressState,
 } from './services/gemini/regulationAuditService';
+import {
+  convertDiffReportToRevisionDraft,
+  executeRegulationVersionDiff,
+  runDemoRegulationVersionDiff,
+} from './services/gemini/regulationDiffService';
 import { generateRevisionDraft } from './services/gemini/revisionDraftService';
+import { recheckNoticeUrlsBatch } from './services/gemini/urlContextService';
 import {
   buildMarkdownReport,
   buildRevisionComparisonHwpx,
@@ -40,12 +65,17 @@ import {
 } from './services/hwpx/hwpxExportBuilder';
 import { getModeKoreanLabel, getVerdictKoreanLabel } from './services/hwpx/templates/qaSectionXml';
 import { convertPackNoticesToSources } from './services/onboardingPack';
+import type { BeforeInstallPromptEvent } from './services/pwaManager';
 import {
   buildWorkspaceBackup,
   loadAuditReports,
+  loadBriefingChecked,
+  loadFaqAnalyticsEvents,
   loadNotices,
   loadSettings,
   saveAuditReports,
+  saveBriefingChecked,
+  saveFaqAnalyticsEvents,
   saveNotices,
   saveSettings,
 } from './services/storageManager';
@@ -77,16 +107,98 @@ export function App() {
   const [revisionError, setRevisionError] = useState<string | null>(null);
   const [revisionDraft, setRevisionDraft] = useState<RevisionDraft | null>(null);
 
-  // Flag to trigger cloud sync right after saving API key
+  // Phase 5~7 Modals & States
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [legacyHwpFileName, setLegacyHwpFileName] = useState<string | null>(null);
+  const [piiReviewRequest, setPiiReviewRequest] = useState<FilePiiReviewRequest | null>(null);
+  const piiReviewResolverRef = useRef<((decision: FilePiiDecision) => void) | null>(null);
+  const [isRecheckingUrls, setIsRecheckingUrls] = useState(false);
+
+  // Regulation Version Diff state
+  const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [diffRunning, setDiffRunning] = useState(false);
+  const [diffError, setDiffError] = useState<string | null>(null);
+  const [diffReport, setDiffReport] = useState<RegulationVersionDiffReport | null>(null);
+
+  // Admin Document Studio state
+  const [adminDocModalOpen, setAdminDocModalOpen] = useState(false);
+  const [adminDocTargetMessage, setAdminDocTargetMessage] = useState<ChatMessage | null>(null);
+
+  // Anonymous FAQ Analytics & Monthly Briefing state
+  const [analyticsModalOpen, setAnalyticsModalOpen] = useState(false);
+  const [faqEvents, setFaqEvents] = useState<FaqAnalyticsEvent[]>([]);
+  const [faqEventsLoaded, setFaqEventsLoaded] = useState(false);
+  const [briefingChecked, setBriefingChecked] = useState<Record<string, boolean>>(() =>
+    loadBriefingChecked()
+  );
+
+  // PWA Online/Offline & Install Prompt state
+  const [isOffline, setIsOffline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
+  const [installPromptEvent, setInstallPromptEvent] =
+    useState<BeforeInstallPromptEvent | null>(null);
+
+  // Flag to trigger cloud sync right after saving API key / School Proxy
   const [pendingCloudSync, setPendingCloudSync] = useState(false);
 
+  // Keep global proxy transport synchronized with settings
   useEffect(() => {
+    setActiveProxyConfigFromSettings(settings);
     saveSettings(settings);
   }, [settings]);
 
   useEffect(() => {
     saveNotices(notices);
   }, [notices]);
+
+  useEffect(() => {
+    saveBriefingChecked(briefingChecked);
+  }, [briefingChecked]);
+
+  useEffect(() => {
+    let active = true;
+    loadFaqAnalyticsEvents().then((loaded) => {
+      if (!active) return;
+      setFaqEvents(loaded);
+      setFaqEventsLoaded(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!faqEventsLoaded) return;
+    void saveFaqAnalyticsEvents(faqEvents);
+  }, [faqEvents, faqEventsLoaded]);
+
+  // Global Cmd/Ctrl+K shortcut for Command Palette + Online/Offline & PWA Install listeners
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+      }
+    };
+    const onOnline = () => setIsOffline(false);
+    const onOffline = () => setIsOffline(true);
+    const onBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      setInstallPromptEvent(e as BeforeInstallPromptEvent);
+    };
+
+    window.addEventListener('keydown', onGlobalKeyDown);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+    return () => {
+      window.removeEventListener('keydown', onGlobalKeyDown);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('beforeinstallprompt', onBeforeInstallPrompt);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -147,20 +259,39 @@ export function App() {
     [updateSettings]
   );
 
+  const handleRequestPiiReview = useCallback(
+    (request: FilePiiReviewRequest): Promise<FilePiiDecision> => {
+      return new Promise((resolve) => {
+        piiReviewResolverRef.current = resolve;
+        setPiiReviewRequest(request);
+      });
+    },
+    []
+  );
+
+  const handleResolvePiiReview = useCallback((decision: FilePiiDecision) => {
+    setPiiReviewRequest(null);
+    const resolver = piiReviewResolverRef.current;
+    piiReviewResolverRef.current = null;
+    resolver?.(decision);
+  }, []);
+
   const vault = useRegulationVault({
     settings,
     onStoreNameChange: (storeName) => updateSettings({ fileSearchStoreName: storeName }),
+    onLegacyHwpDetected: (fileName) => setLegacyHwpFileName(fileName),
+    onRequestPiiReview: handleRequestPiiReview,
   });
 
   useEffect(() => {
-    if (!pendingCloudSync || !settings.apiKey.trim()) return;
+    if (!pendingCloudSync || !hasActiveAiCredential(settings)) return;
     setPendingCloudSync(false);
     void vault.syncFromCloudStore().then((res) => {
       if (res.syncedCount > 0) {
         showToast(`클라우드 Store에서 규정집 ${res.syncedCount}건을 동기화했습니다.`);
       }
     });
-  }, [pendingCloudSync, settings.apiKey, vault, showToast]);
+  }, [pendingCloudSync, settings, vault, showToast]);
 
   const handleApplyUrlResults = useCallback((results: UrlContextCheckResult[]) => {
     if (results.length === 0) return;
@@ -178,12 +309,102 @@ export function App() {
     );
   }, []);
 
+  const handleRecordFaqEvent = useCallback((event: FaqAnalyticsEvent) => {
+    setFaqEvents((prev) => [event, ...prev].slice(0, 500));
+  }, []);
+
   const qa = useQaChat({
     settings,
     documents: vault.documents,
     notices,
     onApplyUrlResults: handleApplyUrlResults,
+    onRecordFaqEvent: handleRecordFaqEvent,
   });
+
+  const handleRecheckAllUrls = useCallback(async () => {
+    const urls = notices.map((n) => n.url).filter((u) => /^https?:\/\//i.test(u));
+    if (urls.length === 0) return;
+    setIsRecheckingUrls(true);
+    try {
+      const res = await recheckNoticeUrlsBatch({
+        apiKey: settings.apiKey,
+        hasActiveCredential: hasActiveAiCredential(settings),
+        noticeUrls: urls,
+      });
+      if (res.results.length > 0) {
+        handleApplyUrlResults(res.results);
+      }
+      showToast(res.summaryNote);
+    } catch (error) {
+      showToast(`공지 재점검 오류: ${formatGeminiError(error)}`);
+    } finally {
+      setIsRecheckingUrls(false);
+    }
+  }, [notices, settings, handleApplyUrlResults, showToast]);
+
+  const handleRunVersionDiff = useCallback(
+    async (oldDocId: string | null, newDocId: string | null) => {
+      setDiffRunning(true);
+      setDiffError(null);
+      try {
+        const oldDoc = vault.documents.find((d) => d.id === oldDocId);
+        const newDoc = vault.documents.find((d) => d.id === newDocId);
+
+        const result =
+          oldDoc && newDoc
+            ? await executeRegulationVersionDiff({
+                apiKey: settings.apiKey,
+                hasActiveCredential: hasActiveAiCredential(settings),
+                schoolName: settings.schoolName,
+                fileSearchStoreName: settings.fileSearchStoreName,
+                oldDoc,
+                newDoc,
+              })
+            : await runDemoRegulationVersionDiff({
+                schoolName: settings.schoolName,
+              });
+        setDiffReport(result);
+        showToast(`학년도 규정 비교 완료 (변경 조항 ${result.items.length}건)`);
+      } catch (error) {
+        setDiffError(formatGeminiError(error));
+      } finally {
+        setDiffRunning(false);
+      }
+    },
+    [vault.documents, settings, showToast]
+  );
+
+  const handleOpenDiffAsRevisionDraft = useCallback((report: RegulationVersionDiffReport) => {
+    const converted = convertDiffReportToRevisionDraft(report);
+    setDiffModalOpen(false);
+    setRevisionError(null);
+    setRevisionLoading(false);
+    setRevisionDraft(converted);
+    setRevisionModalOpen(true);
+  }, []);
+
+  const handleGenerateAdminDoc = useCallback(
+    async (docType: AdminDocType) => {
+      return generateAdminDocumentDraft({
+        apiKey: settings.apiKey,
+        hasActiveCredential: hasActiveAiCredential(settings),
+        docType,
+        context: {
+          schoolName: settings.schoolName,
+          activeMessage: adminDocTargetMessage ?? qa.activeMessage,
+          latestAudit: auditReports[0] ?? null,
+          revisionDraft,
+        },
+      });
+    },
+    [settings, adminDocTargetMessage, qa.activeMessage, auditReports, revisionDraft]
+  );
+
+  const handleInstallPwa = useCallback(async () => {
+    if (!installPromptEvent) return;
+    await installPromptEvent.prompt();
+    setInstallPromptEvent(null);
+  }, [installPromptEvent]);
 
   // Notice handlers
   const handleAddNotice = useCallback((url: string, label?: string) => {
@@ -487,13 +708,16 @@ export function App() {
 
   const citationCount =
     (qa.activeMessage?.answer?.schoolRuleRefs.length ?? 0) +
-    (qa.activeMessage?.answer?.officeNoticeRefs.length ?? 0);
+    (qa.activeMessage?.answer?.officeNoticeRefs.length ?? 0) +
+    (qa.activeMessage?.answer?.nationalLawRefs?.length ?? 0);
 
   const vaultSourceCount =
     vault.documents.filter((d) => d.selected && d.status === 'ready').length +
     notices.filter((n) => n.selected).length;
 
   const printableAnswers = qa.messages.filter((m) => m.role === 'assistant' && m.answer);
+  const activeCredential = hasActiveAiCredential(settings);
+  const canManageVault = canManageVaultDocuments(settings);
 
   const renderLeftSidebarContent = (isDrawer: boolean) => (
     <>
@@ -501,7 +725,8 @@ export function App() {
         documents={vault.documents}
         remoteStores={vault.remoteStores}
         activeStoreName={settings.fileSearchStoreName}
-        hasApiKey={Boolean(settings.apiKey.trim())}
+        hasApiKey={activeCredential}
+        canManageVault={canManageVault}
         isSyncingCloud={vault.isSyncingCloud}
         cloudSyncMessage={vault.cloudSyncMessage}
         quotaStatus={vault.quotaStatus}
@@ -520,10 +745,15 @@ export function App() {
           if (isDrawer) setVaultDrawerOpen(false);
           setAuditModalOpen(true);
         }}
+        onOpenDiffModal={() => {
+          if (isDrawer) setVaultDrawerOpen(false);
+          setDiffModalOpen(true);
+        }}
         onCloseDrawer={isDrawer ? () => setVaultDrawerOpen(false) : undefined}
       />
       <NoticeSourcePanel
         notices={notices}
+        isRecheckingUrls={isRecheckingUrls}
         onAddNotice={handleAddNotice}
         onToggleNotice={handleToggleNotice}
         onDeleteNotice={handleDeleteNotice}
@@ -531,6 +761,9 @@ export function App() {
         onRemoveFallback={handleRemoveFallback}
         onAddStandaloneFallback={handleAddStandaloneFallback}
         onLoadSampleNotice={handleLoadSampleNotice}
+        onRecheckAllUrls={handleRecheckAllUrls}
+        onLegacyHwpDetected={(fileName) => setLegacyHwpFileName(fileName)}
+        onRequestPiiReview={handleRequestPiiReview}
       />
     </>
   );
@@ -542,9 +775,19 @@ export function App() {
         stats={qa.stats}
         messages={qa.messages}
         activeMessage={qa.activeMessage}
+        isOffline={isOffline}
+        canInstallPwa={Boolean(installPromptEvent)}
+        onInstallPwa={() => void handleInstallPwa()}
         onOpenApiKeyModal={() => setApiModalOpen(true)}
         onOpenOnboardingModal={() => setOnboardingModalOpen(true)}
         onOpenAuditModal={() => setAuditModalOpen(true)}
+        onOpenDiffModal={() => setDiffModalOpen(true)}
+        onOpenAdminDocModal={() => {
+          setAdminDocTargetMessage(qa.activeMessage);
+          setAdminDocModalOpen(true);
+        }}
+        onOpenAnalyticsModal={() => setAnalyticsModalOpen(true)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         auditAlertCount={auditAlertCount}
         onUpdateHwpxOptions={handleUpdateHwpxOptions}
         onExportSingleHwpx={() => handleExportSingleHwpx()}
@@ -585,19 +828,35 @@ export function App() {
             presetQuestions={settings.customPresets}
             activeMessageId={qa.activeMessage?.id ?? null}
             currentMode={qa.currentMode}
-            hasApiKey={Boolean(settings.apiKey.trim())}
+            hasApiKey={activeCredential}
             deepVerifyMode={settings.deepVerifyMode}
+            enableNationalLawCheck={settings.enableNationalLawCheck}
             isRunning={qa.isRunning}
             pipelineState={qa.pipelineState}
+            briefingCheckedMap={briefingChecked}
+            onToggleBriefingTask={(taskId) =>
+              setBriefingChecked((prev) => ({ ...prev, [taskId]: !prev[taskId] }))
+            }
             onToggleDeepVerify={() =>
               updateSettings({ deepVerifyMode: !settings.deepVerifyMode })
             }
+            onToggleNationalLawCheck={() =>
+              updateSettings({ enableNationalLawCheck: !settings.enableNationalLawCheck })
+            }
             onAskQuestion={(q) => qa.askQuestion(q)}
+            onCancelRequest={qa.cancelActiveRequest}
+            onRegenerateAnswer={qa.regenerateAnswer}
+            onEditAndResendQuestion={qa.editAndResendQuestion}
+            onDeleteTurn={qa.deleteMessagePair}
             onSelectMessage={qa.setActiveMessageId}
             onClickFootnote={handleClickFootnote}
             onToggleStep={qa.toggleChecklistStep}
             onExportSingleHwpx={(msg) => handleExportSingleHwpx(msg)}
             onOpenRevisionDraft={handleOpenRevisionDraft}
+            onOpenAdminDocStudio={(msg) => {
+              setAdminDocTargetMessage(msg);
+              setAdminDocModalOpen(true);
+            }}
             onOpenApiKeyModal={() => setApiModalOpen(true)}
             onSetupDemoWorkspace={handleSetupDemoWorkspace}
           />
@@ -816,6 +1075,72 @@ export function App() {
           showToast('K-에듀파인 내부결재 기안문 요약을 클립보드에 복사했습니다.')
         }
         onClose={() => setRevisionModalOpen(false)}
+      />
+
+      <RegulationDiffModal
+        open={diffModalOpen}
+        schoolName={settings.schoolName}
+        hasActiveCredential={activeCredential}
+        documents={vault.documents}
+        report={diffReport}
+        running={diffRunning}
+        error={diffError}
+        onRunDiff={handleRunVersionDiff}
+        onOpenAsRevisionDraft={handleOpenDiffAsRevisionDraft}
+        onClose={() => setDiffModalOpen(false)}
+      />
+
+      <AdminDocStudioModal
+        open={adminDocModalOpen}
+        schoolName={settings.schoolName}
+        exportOptions={hwpxExportOptions}
+        onGenerateDraft={handleGenerateAdminDoc}
+        onExportSuccess={(fileName) => showToast(`행정 공문(${fileName})을 저장했습니다.`)}
+        onClose={() => setAdminDocModalOpen(false)}
+      />
+
+      <SchoolAnalyticsModal
+        open={analyticsModalOpen}
+        schoolName={settings.schoolName}
+        localEvents={faqEvents}
+        onClearLocalEvents={() => {
+          setFaqEvents([]);
+          showToast('로컬 익명 질문 통계를 초기화했습니다.');
+        }}
+        onAskTopQuestion={(q) => void qa.askQuestion(q)}
+        onExportSessionFaqHwpx={handleExportSessionHwpx}
+        hasExportableAnswers={printableAnswers.length > 0}
+        onClose={() => setAnalyticsModalOpen(false)}
+      />
+
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        sessions={qa.sessions}
+        documents={vault.documents}
+        auditReports={auditReports}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectSession={qa.selectSession}
+        onAskFromArticle={(q) => void qa.askQuestion(q)}
+        onOpenAudit={() => setAuditModalOpen(true)}
+        onOpenDiff={() => setDiffModalOpen(true)}
+        onOpenAdminDoc={() => {
+          setAdminDocTargetMessage(qa.activeMessage);
+          setAdminDocModalOpen(true);
+        }}
+        onOpenAnalytics={() => setAnalyticsModalOpen(true)}
+        onOpenOnboarding={() => setOnboardingModalOpen(true)}
+        onOpenApiKey={() => setApiModalOpen(true)}
+      />
+
+      <HwpConvertGuideModal
+        open={Boolean(legacyHwpFileName)}
+        fileName={legacyHwpFileName}
+        onClose={() => setLegacyHwpFileName(null)}
+      />
+
+      <FilePiiReviewModal
+        request={piiReviewRequest}
+        onDecide={handleResolvePiiReview}
       />
 
       {/* Toast Notification */}

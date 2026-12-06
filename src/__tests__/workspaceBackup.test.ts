@@ -12,10 +12,16 @@ import {
 } from '../services/storageManager';
 
 describe('regional onboarding packs & workspace backup security', () => {
-  it('provides 6 valid regional education office packs including Gyeongbuk, Seoul, Gyeonggi, Busan, Daegu, National', () => {
-    expect(REGIONAL_ONBOARDING_PACKS).toHaveLength(6);
+  it('provides all 17 regional education office packs plus national pack (18 total)', () => {
+    expect(REGIONAL_ONBOARDING_PACKS).toHaveLength(18);
     const ids = REGIONAL_ONBOARDING_PACKS.map((p) => p.regionId);
-    expect(ids).toEqual(['gyeongbuk', 'seoul', 'gyeonggi', 'busan', 'daegu', 'national']);
+    expect(ids).toContain('gyeongbuk');
+    expect(ids).toContain('seoul');
+    expect(ids).toContain('gyeonggi');
+    expect(ids).toContain('busan');
+    expect(ids).toContain('daegu');
+    expect(ids).toContain('jeju');
+    expect(ids).toContain('national');
 
     for (const tpl of REGIONAL_ONBOARDING_PACKS) {
       expect(tpl.pack.notices.length).toBeGreaterThanOrEqual(2);
@@ -26,12 +32,13 @@ describe('regional onboarding packs & workspace backup security', () => {
     expect(getRegionalPackById('unknown-region').regionId).toBe('gyeongbuk');
   });
 
-  it('strictly strips apiKey during workspace backup serialization and parsing', () => {
+  it('strictly strips apiKey and schoolAccessCode during workspace backup serialization and parsing', () => {
     const payload = buildWorkspaceBackup({
       settings: {
         ...DEFAULT_SETTINGS,
         schoolName: '안동샘플고',
         apiKey: 'AIzaSy-SUPER-SECRET-SHOULD-NEVER-EXPORT',
+        schoolAccessCode: 'ADMIN-SECRET-CODE-999',
       },
       notices: [
         {
@@ -51,20 +58,25 @@ describe('regional onboarding packs & workspace backup security', () => {
     const { json, fileName } = serializeWorkspaceBackup(payload);
     expect(fileName).toContain('안동샘플고');
     expect(json).not.toContain('AIzaSy-SUPER-SECRET');
+    expect(json).not.toContain('ADMIN-SECRET-CODE-999');
     expect(json).not.toContain('"apiKey"');
+    expect(json).not.toContain('"schoolAccessCode"');
 
-    // Even if a malicious/edited JSON injects apiKey, parseWorkspaceBackupJson strips it
+    // Even if a malicious/edited JSON injects apiKey or schoolAccessCode, parseWorkspaceBackupJson strips it
     const poisoned = JSON.stringify({
       ...JSON.parse(json),
       apiKey: 'LEAKED_ROOT',
+      schoolAccessCode: 'LEAKED_CODE',
       settings: {
         ...JSON.parse(json).settings,
         apiKey: 'LEAKED_SETTINGS',
+        schoolAccessCode: 'LEAKED_SETTINGS_CODE',
       },
     });
     const restored = parseWorkspaceBackupJson(poisoned);
     expect((restored as unknown as Record<string, unknown>).apiKey).toBeUndefined();
     expect((restored.settings as unknown as Record<string, unknown>).apiKey).toBeUndefined();
+    expect((restored.settings as unknown as Record<string, unknown>).schoolAccessCode).toBeUndefined();
     expect(restored.sessions).toHaveLength(1);
     expect(restored.notices).toHaveLength(1);
   });

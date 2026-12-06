@@ -23,7 +23,7 @@ export interface RegulationDocument {
   id: string;
   displayName: string;
   originalFileName: string;
-  originalFormat: 'pdf' | 'hwpx' | 'txt';
+  originalFormat: 'pdf' | 'hwpx' | 'docx' | 'xlsx' | 'txt';
   category: RegulationCategory;
   schoolYear: number;
   sizeBytes: number;
@@ -59,7 +59,7 @@ export type NoticeFetchStatus = 'idle' | 'success' | 'error' | 'paywall' | 'unsa
 export interface NoticeFallbackAttachment {
   id: string;
   title: string;
-  sourceType: 'pasted_text' | 'hwpx_file' | 'pdf_file' | 'txt_file';
+  sourceType: 'pasted_text' | 'hwpx_file' | 'docx_file' | 'xlsx_file' | 'pdf_file' | 'txt_file';
   fileName?: string;
   extractedText: string;
   addedAt: string;
@@ -101,6 +101,15 @@ export interface OfficeNoticeRef {
   keyChange: string;
 }
 
+export interface NationalLawRef {
+  lawName: string;
+  articleRef: string;
+  effectiveDate?: string | null;
+  exactQuote: string;
+  hierarchyNote: string;
+  url?: string;
+}
+
 export interface ActionChecklistItem {
   stepOrder: number;
   task: string;
@@ -114,6 +123,7 @@ export interface CrossCheckAnswer {
   summaryAnswer: string;
   schoolRuleRefs: SchoolRuleRef[];
   officeNoticeRefs: OfficeNoticeRef[];
+  nationalLawRefs?: NationalLawRef[];
   conflictDetail: string | null;
   actionChecklist: ActionChecklistItem[];
   followUpQuestions: string[];
@@ -277,7 +287,7 @@ export interface QaSession {
 
 export interface ActiveCitationSelection {
   messageId: string;
-  kind: 'rule' | 'notice' | 'file_citation' | 'url_citation';
+  kind: 'rule' | 'notice' | 'law' | 'file_citation' | 'url_citation';
   index: number;
 }
 
@@ -316,12 +326,80 @@ export interface RegionalOnboardingTemplate {
   pack: SchoolOnboardingPack;
 }
 
+export type RegulationDiffChangeType = 'ADDED' | 'MODIFIED' | 'REMOVED';
+
+export interface RegulationDiffItem {
+  id: string;
+  changeType: RegulationDiffChangeType;
+  articleRef: string;
+  oldClause: string;
+  newClause: string;
+  changeSummary: string;
+  impactNote: string;
+}
+
+export interface RegulationVersionDiffReport {
+  id: string;
+  schoolName: string;
+  oldDocName: string;
+  newDocName: string;
+  createdAt: string;
+  overallSummary: string;
+  items: RegulationDiffItem[];
+  isDemo?: boolean;
+}
+
+export type AdminDocType = 'committee_agenda' | 'parent_letter' | 'staff_notice';
+
+export interface CommitteePacketDraft {
+  docType: 'committee_agenda';
+  agendaNumber: string;
+  committeeName: string;
+  title: string;
+  meetingDate: string;
+  meetingPlace: string;
+  proposalReason: string;
+  keyPoints: string[];
+  resolutionText: string;
+  minutesSummary: string;
+  memberRoles: string[];
+  generatedAt: string;
+  isDemo?: boolean;
+}
+
+export interface NoticeLetterDraft {
+  docType: 'parent_letter' | 'staff_notice';
+  issueNumber: string;
+  title: string;
+  recipientLabel: string;
+  greeting: string;
+  effectiveDate: string;
+  highlights: Array<{ heading: string; detail: string }>;
+  qaItems: Array<{ question: string; answer: string }>;
+  contactDepartment: string;
+  closingNote: string;
+  generatedAt: string;
+  isDemo?: boolean;
+}
+
+export type ConnectionMode = 'byok' | 'school_proxy';
+export type UserRole = 'admin' | 'teacher';
+
+export interface FaqAnalyticsEvent {
+  id: string;
+  createdAt: string;
+  category: string;
+  sanitizedQuestion: string;
+  verdict: CrossCheckVerdict;
+  mode: QaMode;
+}
+
 export interface WorkspaceBackupPayload {
   schemaVersion: '1.0';
   exportedAt: string;
   schoolName: string;
-  /** Security: apiKey is NEVER stored in workspace backups */
-  settings: Omit<AppSettings, 'apiKey'>;
+  /** Security: apiKey & schoolAccessCode are NEVER stored in workspace backups */
+  settings: Omit<AppSettings, 'apiKey' | 'schoolAccessCode'>;
   notices: NoticeSource[];
   documentsMeta: RegulationDocument[];
   sessions: QaSession[];
@@ -331,8 +409,13 @@ export interface WorkspaceBackupPayload {
 export interface AppSettings {
   schoolName: string;
   apiKey: string;
+  connectionMode: ConnectionMode;
+  schoolProxyUrl: string;
+  schoolAccessCode: string;
+  userRole: UserRole;
   fileSearchStoreName: string | null;
   enableWebSearchFallback: boolean;
+  enableNationalLawCheck: boolean;
   deepVerifyMode: boolean;
   hwpxApprovalMode: HwpxApprovalMode;
   hwpxIncludePageNumbers: boolean;

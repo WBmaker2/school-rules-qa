@@ -178,8 +178,95 @@ async function runE2E() {
     await page.getByTestId('citation-slide-drawer').waitFor({ state: 'hidden' });
     console.log('✓ Scenario 7: Mobile viewport vault drawer & citation drawer verified');
 
+    // ------------------------------------------------------------------
+    // Scenario 8: Pre-upload File PII Scan Modal (mask & safe upload)
+    // ------------------------------------------------------------------
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.getByTestId('regulation-file-input').setInputFiles({
+      name: '2026_테스트_명단포함규정.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from(
+        '제1조(목적) 홍길동 학생 연락처 010-5555-6666 에 관한 규정이다.',
+        'utf-8'
+      ),
+    });
+    await page.getByTestId('file-pii-review-modal').waitFor({ state: 'visible', timeout: 5000 });
+    await page.getByTestId('pii-file-mask-btn').click();
+    await page.getByTestId('file-pii-review-modal').waitFor({ state: 'hidden' });
+    console.log('✓ Scenario 8: Pre-upload file PII scan modal & masked safe upload verified');
+
+    // ------------------------------------------------------------------
+    // Scenario 9: Command Palette (open, search article/action, close)
+    // ------------------------------------------------------------------
+    await page.getByTestId('open-command-palette-btn').click();
+    await page.getByTestId('command-palette-modal').waitFor({ state: 'visible' });
+    await page.getByTestId('command-palette-input').fill('안건지');
+    await page.getByTestId('command-item-act-admindoc').waitFor({ state: 'visible' });
+    await page.getByTestId('command-item-act-admindoc').click();
+    console.log('✓ Scenario 9: Command Palette search & launch verified');
+
+    // ------------------------------------------------------------------
+    // Scenario 10: Admin Doc Studio (Committee Agenda .hwpx) + Regulation Version Diff
+    // ------------------------------------------------------------------
+    await page.getByTestId('admin-doc-studio-modal').waitFor({ state: 'visible' });
+    await page.getByTestId('generate-admin-doc-btn').click();
+    await page.getByTestId('admin-doc-title-input').waitFor({ state: 'visible', timeout: 5000 });
+    const [agendaDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByTestId('download-admin-doc-hwpx-btn').click(),
+    ]);
+    const agendaPath = await agendaDownload.path();
+    const agendaZip = await JSZip.loadAsync(await fs.readFile(agendaPath));
+    assert.equal(await agendaZip.file('mimetype').async('string'), 'application/hwp+zip');
+    await page.keyboard.press('Escape');
+
+    // Regulation Version Diff
+    await page.getByTestId('tools-menu-btn').click();
+    await page.getByTestId('tools-diff-btn').click();
+    await page.getByTestId('regulation-diff-modal').waitFor({ state: 'visible' });
+    await page.getByTestId('run-version-diff-btn').click();
+    await page.getByTestId('diff-item-card').first().waitFor({ state: 'visible', timeout: 5000 });
+    await page.keyboard.press('Escape');
+    console.log('✓ Scenario 10: Admin Doc Studio (.hwpx) & Regulation Version Diff verified');
+
+    // ------------------------------------------------------------------
+    // Scenario 11: 3-Tier National Law Verification ([법령1]) + 17-Region Pack (Jeju)
+    // ------------------------------------------------------------------
+    await page.getByTestId('national-law-toggle').click();
+    await questionInput.fill('독감 법정감염병 등교중지 인정점 기준을 상위 법령까지 알려주세요');
+    await page.getByTestId('send-question-btn').click();
+    await page.getByTestId('footnote-law-1').first().waitFor({ state: 'visible', timeout: 10000 });
+    await page.getByTestId('footnote-law-1').first().click();
+    const lawCard = page.getByTestId('citation-law-card-1');
+    await lawCard.waitFor({ state: 'visible' });
+    assert.equal(await lawCard.getAttribute('data-highlighted'), 'true');
+
+    await page.getByTestId('onboarding-pack-btn').click();
+    await page.getByTestId('region-pack-option-jeju').click();
+    await page.getByTestId('apply-regional-pack-btn').click();
+    await page.keyboard.press('Escape');
+    console.log('✓ Scenario 11: 3-tier National Law ([법령1]) & 17-region onboarding pack verified');
+
+    // ------------------------------------------------------------------
+    // Scenario 12: Monthly Briefing + TOP FAQ Analytics + School Proxy Mode UI
+    // ------------------------------------------------------------------
+    await page.getByTestId('toggle-monthly-briefing-btn').click();
+    await page.getByTestId('monthly-briefing-question-chip').first().waitFor({ state: 'visible' });
+    await page.getByTestId('toggle-monthly-briefing-btn').click();
+
+    await page.getByTestId('tools-menu-btn').click();
+    await page.getByTestId('tools-analytics-btn').click();
+    await page.getByTestId('school-analytics-modal').waitFor({ state: 'visible' });
+    await page.keyboard.press('Escape');
+
+    await page.getByTestId('api-key-btn').click();
+    await page.getByTestId('mode-school-proxy-btn').click();
+    await page.getByTestId('school-proxy-url-input').waitFor({ state: 'visible' });
+    await page.keyboard.press('Escape');
+    console.log('✓ Scenario 12: Monthly briefing, TOP FAQ dashboard & School Proxy UI verified');
+
     assert.equal(consoleErrors.length, 0, `Unexpected page errors: ${consoleErrors.join('; ')}`);
-    console.log('\n[E2E] All 7 scenarios passed with 0 page errors!');
+    console.log('\n[E2E] All 12 scenarios passed with 0 page errors!');
   } finally {
     if (browser) {
       await browser.close();

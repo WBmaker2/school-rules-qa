@@ -85,3 +85,76 @@ ${targetUrls.map((url, idx) => `${idx + 1}. ${url}`).join('\n')}`,
     usage,
   };
 }
+
+export interface BatchRecheckNoticeResult {
+  results: UrlContextCheckResult[];
+  summaryNote: string;
+  isDemo: boolean;
+}
+
+/**
+ * Rechecks all registered public notice URLs in a single url_context call
+ * (or simulated check when running in demo mode without API key / proxy).
+ */
+export async function recheckNoticeUrlsBatch(params: {
+  apiKey: string;
+  hasActiveCredential: boolean;
+  noticeUrls: string[];
+}): Promise<BatchRecheckNoticeResult> {
+  const validUrls = params.noticeUrls
+    .map((u) => u.trim())
+    .filter((u) => /^https?:\/\//i.test(u))
+    .slice(0, MAX_NOTICE_URLS);
+
+  if (validUrls.length === 0) {
+    return {
+      results: [],
+      summaryNote: '재점검할 공개 웹 URL이 없습니다.',
+      isDemo: !params.hasActiveCredential,
+    };
+  }
+
+  if (!params.hasActiveCredential) {
+    await new Promise((r) => setTimeout(r, 260));
+    const results: UrlContextCheckResult[] = validUrls.map((url) => {
+      const blocked = /login|blocked|intranet|neis/i.test(url);
+      return {
+        url,
+        status: blocked ? 'paywall' : 'success',
+        isError: blocked,
+      };
+    });
+    const okCount = results.filter((r) => !r.isError).length;
+    return {
+      results,
+      summaryNote: `[체험 모드] 공지 URL ${validUrls.length}건 재점검 완료 (정상 ${okCount}건 · 제한 ${validUrls.length - okCount}건)`,
+      isDemo: true,
+    };
+  }
+
+  const ai = createGeminiClient(params.apiKey);
+  const interaction = await ai.interactions.create({
+    model: GEMINI_MODEL,
+    store: false,
+    input: `아래 교육청 공지 URL 목록의 접근 가능 여부와 최근 수정/신규 게시 핵심 요지를 각 URL당 1줄로 짧게 요약해 줘.
+${validUrls.map((u, i) => `${i + 1}. ${u}`).join('\n')}`,
+    tools: [{ type: 'url_context' as const }],
+    generation_config: {
+      thinking_level: 'minimal',
+    },
+  });
+
+  const parsed = parseInteractionCitations(interaction);
+  const resultMap = new Map(parsed.urlContextResults.map((r) => [r.url, r]));
+  const normalizedResults: UrlContextCheckResult[] = validUrls.map((url) => {
+    const matched = resultMap.get(url);
+    return matched ?? { url, status: 'success', isError: false };
+  });
+
+  const okCount = normalizedResults.filter((r) => !r.isError).length;
+  return {
+    results: normalizedResults,
+    summaryNote: `공지 URL ${validUrls.length}건 일괄 재점검 완료 (정상 ${okCount}건 · 접근 제한 ${validUrls.length - okCount}건)`,
+    isDemo: false,
+  };
+}

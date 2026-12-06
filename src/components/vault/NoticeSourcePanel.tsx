@@ -7,6 +7,7 @@ import {
   Globe,
   Paperclip,
   Plus,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Trash2,
@@ -15,10 +16,17 @@ import {
 import type { NoticeFallbackAttachment, NoticeFetchStatus, NoticeSource } from '../../types/rulesQa';
 import { MAX_NOTICE_URLS, validateNoticeUrl } from '../../services/gemini/urlContextService';
 import { extractTextFromHwpx } from '../../services/hwpx/hwpxTextExtractor';
+import {
+  extractTextFromDocx,
+  extractTextFromXlsx,
+  isLegacyHwpFile,
+} from '../../services/parsers/officeTextExtractor';
 import { scanAndSanitizePii } from '../../services/piiSanitizer';
+import type { FilePiiDecision, FilePiiReviewRequest } from '../FilePiiReviewModal';
 
 interface NoticeSourcePanelProps {
   notices: NoticeSource[];
+  isRecheckingUrls?: boolean;
   onAddNotice: (url: string, label?: string) => void;
   onToggleNotice: (noticeId: string) => void;
   onDeleteNotice: (noticeId: string) => void;
@@ -26,6 +34,9 @@ interface NoticeSourcePanelProps {
   onRemoveFallback: (noticeId: string) => void;
   onAddStandaloneFallback: (attachment: NoticeFallbackAttachment) => void;
   onLoadSampleNotice: () => void;
+  onRecheckAllUrls?: () => Promise<void>;
+  onLegacyHwpDetected?: (fileName: string) => void;
+  onRequestPiiReview?: (request: FilePiiReviewRequest) => Promise<FilePiiDecision>;
 }
 
 function getStatusBadge(status: NoticeFetchStatus) {
@@ -65,6 +76,7 @@ function getStatusBadge(status: NoticeFetchStatus) {
 
 export function NoticeSourcePanel({
   notices,
+  isRecheckingUrls = false,
   onAddNotice,
   onToggleNotice,
   onDeleteNotice,
@@ -72,6 +84,9 @@ export function NoticeSourcePanel({
   onRemoveFallback,
   onAddStandaloneFallback,
   onLoadSampleNotice,
+  onRecheckAllUrls,
+  onLegacyHwpDetected,
+  onRequestPiiReview,
 }: NoticeSourcePanelProps) {
   const [urlInput, setUrlInput] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
@@ -169,6 +184,10 @@ export function NoticeSourcePanel({
     if (!file) return;
 
     setFileError(null);
+    if (isLegacyHwpFile(file.name)) {
+      onLegacyHwpDetected?.(file.name);
+      return;
+    }
     const lower = file.name.toLowerCase();
 
     try {
@@ -179,6 +198,14 @@ export function NoticeSourcePanel({
         const res = await extractTextFromHwpx(file, file.name);
         extractedText = res.text;
         sourceType = 'hwpx_file';
+      } else if (lower.endsWith('.docx')) {
+        const res = await extractTextFromDocx(file, file.name);
+        extractedText = res.text;
+        sourceType = 'docx_file';
+      } else if (lower.endsWith('.xlsx')) {
+        const res = await extractTextFromXlsx(file, file.name);
+        extractedText = res.text;
+        sourceType = 'xlsx_file';
       } else if (lower.endsWith('.txt') || lower.endsWith('.md')) {
         extractedText = await file.text();
         sourceType = 'txt_file';
@@ -212,8 +239,23 @@ export function NoticeSourcePanel({
         extractedText = `[공지 PDF: ${file.name} / ${pdf.numPages}쪽]\n\n${pageTexts.join('\n\n')}${truncationNote}`;
         sourceType = 'pdf_file';
       } else {
-        setFileError('HWPX, PDF, TXT 파일만 첨부할 수 있습니다.');
+        setFileError('HWPX, DOCX, XLSX, PDF, TXT 파일만 첨부할 수 있습니다.');
         return;
+      }
+
+      // Pre-upload PII check for notice attachments
+      const piiScan = scanAndSanitizePii(extractedText);
+      if (piiScan.hasPii && onRequestPiiReview) {
+        const decision = await onRequestPiiReview({
+          fileName: file.name,
+          targetLabel: '공지 첨부',
+          canAutoMask: true,
+          scanResult: piiScan,
+        });
+        if (decision === 'cancel') return;
+        if (decision === 'mask_and_upload') {
+          extractedText = piiScan.sanitizedText;
+        }
       }
 
       const attachment: NoticeFallbackAttachment = {
@@ -242,15 +284,29 @@ export function NoticeSourcePanel({
   return (
     <section className="flex min-h-0 flex-1 flex-col bg-white">
       {/* Header */}
-      <div className="flex items-center justify-between px-3.5 pt-3 pb-2">
-        <div className="flex items-center gap-2">
-          <Globe className="h-4 w-4 text-teal-700" />
-          <h2 className="text-xs font-bold tracking-tight text-slate-900">교육청 최신 공지</h2>
+      <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Globe className="h-4 w-4 shrink-0 text-teal-700" />
+          <h2 className="truncate text-xs font-bold tracking-tight text-slate-900">교육청 최신 공지</h2>
           <span className="rounded-full bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800 tabular-nums">
             {selectedCount}/{notices.length}
           </span>
         </div>
-        <span className="text-[10px] font-medium text-slate-400">URL Context (최대 20개)</span>
+        {onRecheckAllUrls && notices.some((n) => /^https?:\/\//i.test(n.url)) ? (
+          <button
+            type="button"
+            disabled={isRecheckingUrls}
+            data-testid="recheck-all-urls-btn"
+            onClick={() => void onRecheckAllUrls()}
+            title="등록된 모든 교육청 공지 URL 접근 상태 일괄 재점검"
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-teal-200 bg-teal-50 px-2 py-1 text-[10px] font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-2.5 w-2.5 ${isRecheckingUrls ? 'animate-spin' : ''}`} />
+            <span>일괄 재점검</span>
+          </button>
+        ) : (
+          <span className="text-[10px] font-medium text-slate-400">URL Context (최대 20개)</span>
+        )}
       </div>
 
       {/* URL Input Form */}
@@ -302,7 +358,7 @@ export function NoticeSourcePanel({
         <input
           ref={fallbackFileInputRef}
           type="file"
-          accept=".hwpx,.pdf,.txt,.md"
+          accept=".hwpx,.docx,.xlsx,.pdf,.txt,.md,.hwp"
           onChange={handleFallbackFileChange}
           className="hidden"
           data-testid="notice-fallback-file-input"

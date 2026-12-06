@@ -1,10 +1,24 @@
 import { GoogleGenAI } from '@google/genai';
 import type { TokenUsageMetrics } from '../../types/rulesQa';
+import { getActiveProxyConfig, isSchoolProxyActive } from './proxyTransport';
 
 export const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const EMBEDDING_MODEL = 'models/gemini-embedding-2';
 
 export function createGeminiClient(apiKey: string): GoogleGenAI {
+  if (isSchoolProxyActive()) {
+    const proxy = getActiveProxyConfig();
+    return new GoogleGenAI({
+      apiKey: 'school-proxy-managed',
+      httpOptions: {
+        baseUrl: `${proxy.proxyUrl}/api/gemini`,
+        headers: {
+          'X-School-Code': proxy.accessCode,
+        },
+      },
+    });
+  }
+
   const trimmed = apiKey.trim();
   if (!trimmed) {
     throw new Error('Google AI Studio API 키가 설정되지 않았습니다.');

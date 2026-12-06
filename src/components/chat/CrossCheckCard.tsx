@@ -9,10 +9,13 @@ import {
   ChevronUp,
   FileDiff,
   FileDown,
+  FileSpreadsheet,
   HelpCircle,
   ListChecks,
+  RefreshCw,
   Scale,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import type {
   ActiveCitationSelection,
@@ -24,12 +27,16 @@ import type {
 interface CrossCheckCardProps {
   message: ChatMessage;
   isSelected: boolean;
+  isRunning?: boolean;
   onSelectMessage: (messageId: string) => void;
   onClickFootnote: (selection: ActiveCitationSelection) => void;
   onToggleStep: (messageId: string, stepOrder: number) => void;
   onFollowUpClick: (question: string) => void;
   onExportSingleHwpx: (message: ChatMessage) => Promise<void>;
   onOpenRevisionDraft: (message: ChatMessage) => Promise<void>;
+  onOpenAdminDocStudio?: (message: ChatMessage) => void;
+  onRegenerate?: (messageId: string) => Promise<void>;
+  onDeleteTurn?: (messageId: string) => void;
 }
 
 function getVerdictStyle(verdict: CrossCheckVerdict) {
@@ -85,16 +92,24 @@ function renderSummaryWithFootnotes(
   messageId: string,
   onClickFootnote: (selection: ActiveCitationSelection) => void
 ) {
-  const tokenRegex = /(\[(?:규정|공지)\s*\d+\])/g;
+  const tokenRegex = /(\[(?:규정|공지|법령)\s*\d+\])/g;
   const parts = text.split(tokenRegex);
 
   return parts.map((part, idx) => {
-    const match = part.match(/^\[(규정|공지)\s*(\d+)\]$/);
+    const match = part.match(/^\[(규정|공지|법령)\s*(\d+)\]$/);
     if (!match) {
       return <Fragment key={idx}>{part}</Fragment>;
     }
-    const kind = match[1] === '규정' ? 'rule' : 'notice';
+    const kind =
+      match[1] === '규정' ? 'rule' : match[1] === '공지' ? 'notice' : 'law';
     const refIndex = Math.max(0, Number(match[2]) - 1);
+
+    const toneCls =
+      kind === 'rule'
+        ? 'bg-blue-100 text-blue-800 hover:bg-blue-200'
+        : kind === 'notice'
+          ? 'bg-teal-100 text-teal-800 hover:bg-teal-200'
+          : 'bg-purple-100 text-purple-800 hover:bg-purple-200';
 
     return (
       <button
@@ -105,11 +120,7 @@ function renderSummaryWithFootnotes(
           e.stopPropagation();
           onClickFootnote({ messageId, kind, index: refIndex });
         }}
-        className={`mx-0.5 inline-flex -translate-y-0.5 items-center rounded px-1.5 py-0.5 text-[11px] font-bold transition ${
-          kind === 'rule'
-            ? 'bg-blue-100 text-blue-800 hover:bg-blue-200'
-            : 'bg-teal-100 text-teal-800 hover:bg-teal-200'
-        }`}
+        className={`mx-0.5 inline-flex -translate-y-0.5 items-center rounded px-1.5 py-0.5 text-[11px] font-bold transition ${toneCls}`}
         title="클릭하여 우측 원문 출처 패널에서 바로 대조"
       >
         {part}
@@ -121,12 +132,16 @@ function renderSummaryWithFootnotes(
 export function CrossCheckCard({
   message,
   isSelected,
+  isRunning = false,
   onSelectMessage,
   onClickFootnote,
   onToggleStep,
   onFollowUpClick,
   onExportSingleHwpx,
   onOpenRevisionDraft,
+  onOpenAdminDocStudio,
+  onRegenerate,
+  onDeleteTurn,
 }: CrossCheckCardProps) {
   const [checklistOpen, setChecklistOpen] = useState(true);
   const [thoughtOpen, setThoughtOpen] = useState(false);
@@ -198,7 +213,7 @@ export function CrossCheckCard({
           )}
         </div>
 
-        <div className="no-print flex items-center gap-1.5">
+        <div className="no-print flex flex-wrap items-center gap-1.5">
           {needsRevisionTable && (
             <button
               type="button"
@@ -213,6 +228,20 @@ export function CrossCheckCard({
               <span>신·구조문대비표</span>
             </button>
           )}
+          {onOpenAdminDocStudio && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenAdminDocStudio(message);
+              }}
+              title="이 검증 결과로 위원회 안건지·가정통신문 .hwpx 생성"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300/80 bg-white/90 px-2 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-white hover:text-amber-800"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-amber-600" />
+              <span className="hidden sm:inline">안건·안내문</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={handleSingleExport}
@@ -223,6 +252,37 @@ export function CrossCheckCard({
             <FileDown className="h-3.5 w-3.5 text-blue-700" />
             <span>{exporting ? '생성 중...' : '근거서 .hwpx'}</span>
           </button>
+          {onRegenerate && (
+            <button
+              type="button"
+              disabled={isRunning}
+              data-testid="regenerate-answer-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                void onRegenerate(message.id);
+              }}
+              title="동일 질문으로 다시 답변 생성"
+              aria-label="답변 재생성"
+              className="rounded-lg border border-slate-200 bg-white/90 p-1.5 text-slate-500 transition hover:bg-white hover:text-blue-700 disabled:opacity-40"
+            >
+              <RefreshCw className="h-3 w-3" />
+            </button>
+          )}
+          {onDeleteTurn && (
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteTurn(message.id);
+              }}
+              title="이 질의·응답 턴 삭제"
+              aria-label="질의응답 턴 삭제"
+              className="rounded-lg border border-slate-200 bg-white/90 p-1.5 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -255,7 +315,9 @@ export function CrossCheckCard({
         )}
 
         {/* Quick Citation Chips */}
-        {(answer.schoolRuleRefs.length > 0 || answer.officeNoticeRefs.length > 0) && (
+        {(answer.schoolRuleRefs.length > 0 ||
+          answer.officeNoticeRefs.length > 0 ||
+          (answer.nationalLawRefs && answer.nationalLawRefs.length > 0)) && (
           <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-3">
             <span className="mr-1 text-[11px] font-semibold text-slate-500">근거 바로보기:</span>
             {answer.schoolRuleRefs.map((ref, idx) => (
@@ -286,6 +348,20 @@ export function CrossCheckCard({
               >
                 <span>[공지{idx + 1}]</span>
                 <span className="max-w-[180px] truncate font-medium">{ref.noticeTitle}</span>
+              </button>
+            ))}
+            {(answer.nationalLawRefs ?? []).map((ref, idx) => (
+              <button
+                key={`law-chip-${idx}`}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onClickFootnote({ messageId: message.id, kind: 'law', index: idx });
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-purple-200 bg-purple-50/70 px-2 py-1 text-[11px] font-semibold text-purple-800 transition hover:bg-purple-100"
+              >
+                <span>[법령{idx + 1}]</span>
+                <span className="max-w-[180px] truncate font-medium">{ref.lawName}</span>
               </button>
             ))}
           </div>

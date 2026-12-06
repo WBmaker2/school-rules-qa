@@ -1,5 +1,11 @@
 import JSZip from 'jszip';
-import type { ChatMessage, HwpxExportOptions, RevisionDraft } from '../../types/rulesQa';
+import type {
+  ChatMessage,
+  CommitteePacketDraft,
+  HwpxExportOptions,
+  NoticeLetterDraft,
+  RevisionDraft,
+} from '../../types/rulesQa';
 import {
   HWPX_MIMETYPE,
   buildContainerXml,
@@ -7,8 +13,10 @@ import {
   buildSettingsXml,
   buildVersionXml,
 } from './templates/containerXml';
+import { buildCommitteePacketSectionXml } from './templates/committeeSectionXml';
 import { buildContentHpf } from './templates/contentHpf';
 import { buildHeaderXml } from './templates/headerXml';
+import { buildNoticeLetterSectionXml } from './templates/letterSectionXml';
 import {
   DEFAULT_HWPX_OPTIONS,
   buildSessionFaqSectionXml,
@@ -128,6 +136,49 @@ export async function buildRevisionComparisonHwpx(
     `심의 기구: ${draft.committeeName}`,
     `개정 취지: ${draft.summaryReason}`,
     `조문 건수: ${draft.rows.length}건`,
+  ].join('\n');
+
+  return packageHwpxArchive({ title, section0Xml, previewText, fileName });
+}
+
+export async function buildCommitteePacketHwpx(
+  draft: CommitteePacketDraft,
+  schoolName: string,
+  options?: Partial<HwpxExportOptions>
+): Promise<HwpxExportResult> {
+  const opts = resolveOptions(options);
+  const today = new Date().toISOString().slice(0, 10);
+  const shortName = sanitizeFilename(draft.committeeName.slice(0, 20));
+  const fileName = `심의안건지_회의록_${shortName}_${today}.hwpx`;
+  const title = `${schoolName} ${draft.committeeName} 심의 안건지 및 회의록`;
+  const section0Xml = buildCommitteePacketSectionXml(draft, schoolName, opts);
+  const previewText = [
+    `[${schoolName}] ${draft.committeeName} 심의 안건지 (${draft.agendaNumber})`,
+    `안건명: ${draft.title}`,
+    `일시/장소: ${draft.meetingDate} / ${draft.meetingPlace}`,
+    `의결 주문: ${draft.resolutionText}`,
+  ].join('\n');
+
+  return packageHwpxArchive({ title, section0Xml, previewText, fileName });
+}
+
+export async function buildNoticeLetterHwpx(
+  draft: NoticeLetterDraft,
+  schoolName: string,
+  options?: Partial<HwpxExportOptions>
+): Promise<HwpxExportResult> {
+  const opts = resolveOptions(options);
+  const today = new Date().toISOString().slice(0, 10);
+  const prefix = draft.docType === 'parent_letter' ? '가정통신문' : '교직원안내문';
+  const shortTitle = sanitizeFilename(draft.title.slice(0, 22));
+  const fileName = `${prefix}_${shortTitle}_${today}.hwpx`;
+  const title = `${schoolName} ${prefix} - ${draft.title}`;
+  const section0Xml = buildNoticeLetterSectionXml(draft, schoolName, opts);
+  const previewText = [
+    `[${schoolName}] ${prefix} (${draft.issueNumber})`,
+    `제목: ${draft.title}`,
+    `시행: ${draft.effectiveDate}`,
+    ...draft.highlights.map((h) => `- ${h.heading}`),
   ].join('\n');
 
   return packageHwpxArchive({ title, section0Xml, previewText, fileName });

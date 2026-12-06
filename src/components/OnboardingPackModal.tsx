@@ -80,6 +80,7 @@ export function OnboardingPackModal({
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open) {
+      setActiveTab('regional');
       setPackName(`${schoolName || '우리 학교'} 업무 온보딩 팩`);
       setFeedback(null);
       if (!dialog.open) dialog.showModal();
@@ -254,7 +255,7 @@ export function OnboardingPackModal({
       {/* Tabs */}
       <div className="flex border-b border-slate-100 bg-slate-50/70 px-5 pt-2">
         {[
-          { id: 'regional' as const, label: '지역 교육청 팩 (6종)', icon: MapPin },
+          { id: 'regional' as const, label: `전국 시도교육청 팩 (${REGIONAL_ONBOARDING_PACKS.length}종)`, icon: MapPin },
           { id: 'presets' as const, label: `질문 프리셋 편집 (${presetQuestions.length})`, icon: ListChecks },
           { id: 'backup' as const, label: '팩 공유 · 전체 백업', icon: Archive },
         ].map((tab) => {
@@ -284,10 +285,10 @@ export function OnboardingPackModal({
 
       {/* Tab Body */}
       <div className="workspace-scroll max-h-[65dvh] space-y-4 overflow-y-auto px-5 py-4">
-        {/* TAB 1: Regional Education Office Packs */}
+        {/* TAB 1: Regional Education Office Packs (All 17 + National) */}
         {activeTab === 'regional' && (
           <div className="space-y-3.5">
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <div className="workspace-scroll grid max-h-48 grid-cols-2 gap-2 overflow-y-auto pr-1 sm:grid-cols-3">
               {REGIONAL_ONBOARDING_PACKS.map((tpl) => {
                 const isSelected = tpl.regionId === selectedRegionId;
                 return (
@@ -296,14 +297,16 @@ export function OnboardingPackModal({
                     type="button"
                     data-testid={`region-pack-option-${tpl.regionId}`}
                     onClick={() => setSelectedRegionId(tpl.regionId)}
-                    className={`rounded-xl border p-2.5 text-left transition ${
+                    className={`rounded-xl border p-2 text-left transition ${
                       isSelected
                         ? 'border-teal-600 bg-teal-50/80 ring-2 ring-teal-100'
                         : 'border-slate-200 bg-white hover:border-teal-300'
                     }`}
                   >
-                    <div className="text-xs font-bold text-slate-900">{tpl.regionLabel}</div>
-                    <div className="mt-0.5 text-[10px] font-medium text-teal-700">
+                    <div className="truncate text-[11px] font-bold text-slate-900">
+                      {tpl.regionLabel}
+                    </div>
+                    <div className="mt-0.5 truncate text-[10px] font-medium text-teal-700">
                       {tpl.domainHint}
                     </div>
                   </button>

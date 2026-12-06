@@ -13,7 +13,17 @@ import {
   uploadRegulationToStore,
 } from '../services/gemini/fileSearchService';
 import { formatGeminiError } from '../services/gemini/geminiClient';
+import {
+  canManageVaultDocuments,
+  hasActiveAiCredential,
+} from '../services/gemini/proxyTransport';
 import { extractTextFromHwpx } from '../services/hwpx/hwpxTextExtractor';
+import {
+  extractTextFromDocx,
+  extractTextFromXlsx,
+  isLegacyHwpFile,
+} from '../services/parsers/officeTextExtractor';
+import { scanAndSanitizePii } from '../services/piiSanitizer';
 import { calculateQuotaStatus, checkUploadQuota } from '../services/quotaEstimator';
 import {
   deleteLocalPdfBuffer,
@@ -23,15 +33,23 @@ import {
   saveLocalPdfBuffer,
   saveLocalTextDocument,
 } from '../services/storageManager';
+import type {
+  FilePiiDecision,
+  FilePiiReviewRequest,
+} from '../components/FilePiiReviewModal';
 
 export interface UseRegulationVaultParams {
   settings: AppSettings;
   onStoreNameChange: (storeName: string | null) => void;
+  onLegacyHwpDetected?: (fileName: string) => void;
+  onRequestPiiReview?: (request: FilePiiReviewRequest) => Promise<FilePiiDecision>;
 }
 
 export function useRegulationVault({
   settings,
   onStoreNameChange,
+  onLegacyHwpDetected,
+  onRequestPiiReview,
 }: UseRegulationVaultParams) {
   const [documents, setDocuments] = useState<RegulationDocument[]>(() => loadDocuments());
   const [remoteStores, setRemoteStores] = useState<RemoteFileSearchStoreInfo[]>([]);
@@ -52,8 +70,8 @@ export function useRegulationVault({
 
   const syncFromCloudStore = useCallback(
     async (storeNameOverride?: string) => {
-      if (!settings.apiKey.trim()) {
-        setUploadError('클라우드 Store 동기화를 사용하려면 먼저 상단에서 API 키를 설정해 주세요.');
+      if (!hasActiveAiCredential(settings)) {
+        setUploadError('클라우드 Store 동기화를 사용하려면 먼저 상단에서 API 키 또는 학교 프록시를 설정해 주세요.');
         return { syncedCount: 0, storeName: null as string | null };
       }
 
@@ -129,7 +147,10 @@ export function useRegulationVault({
         setIsSyncingCloud(false);
       }
     },
-    [settings.apiKey, settings.fileSearchStoreName, settings.schoolName, onStoreNameChange]
+    [
+      settings,
+      onStoreNameChange,
+    ]
   );
 
   const uploadFiles = useCallback(
@@ -138,6 +159,11 @@ export function useRegulationVault({
       category: RegulationCategory,
       schoolYear: number
     ) => {
+      if (!canManageVaultDocuments(settings)) {
+        setUploadError('현재 일반 교사(읽기 전용) 모드입니다. 규정집 업로드는 관리자 계정에서만 가능합니다.');
+        return;
+      }
+
       const fileArray = Array.from(files);
       if (fileArray.length === 0) return;
 
@@ -149,13 +175,21 @@ export function useRegulationVault({
 
       for (const file of fileArray) {
         const lowerName = file.name.toLowerCase();
+
+        if (isLegacyHwpFile(file.name)) {
+          onLegacyHwpDetected?.(file.name);
+          continue;
+        }
+
         const isHwpx = lowerName.endsWith('.hwpx');
+        const isDocx = lowerName.endsWith('.docx');
+        const isXlsx = lowerName.endsWith('.xlsx');
         const isPdf = lowerName.endsWith('.pdf');
         const isTxt = lowerName.endsWith('.txt') || lowerName.endsWith('.md');
 
-        if (!isHwpx && !isPdf && !isTxt) {
+        if (!isHwpx && !isDocx && !isXlsx && !isPdf && !isTxt) {
           setUploadError(
-            `지원하지 않는 파일 형식입니다 (${file.name}). PDF, HWPX, TXT 파일만 업로드할 수 있습니다.`
+            `지원하지 않는 파일 형식입니다 (${file.name}). PDF, HWPX, DOCX, XLSX, TXT 파일만 업로드할 수 있습니다.`
           );
           continue;
         }
@@ -172,9 +206,13 @@ export function useRegulationVault({
         const docId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const originalFormat: RegulationDocument['originalFormat'] = isHwpx
           ? 'hwpx'
-          : isPdf
-            ? 'pdf'
-            : 'txt';
+          : isDocx
+            ? 'docx'
+            : isXlsx
+              ? 'xlsx'
+              : isPdf
+                ? 'pdf'
+                : 'txt';
 
         const placeholderDoc: RegulationDocument = {
           id: docId,
@@ -197,31 +235,106 @@ export function useRegulationVault({
           let statsSummary: string | undefined;
           let hasLocalPdf = false;
           let hasLocalText = false;
+          let extractedFullText: string | null = null;
 
           if (isHwpx) {
             setUploadProgressText(`[${file.name}] HWPX 문단 및 병합 표 구조 추출 중...`);
             const extracted = await extractTextFromHwpx(file, file.name);
-            uploadBlob = new Blob([extracted.text], { type: 'text/plain;charset=utf-8' });
-            extractedPreview = extracted.preview;
-            hasLocalText = await saveLocalTextDocument(docId, extracted.text);
-            statsSummary = `구역 ${extracted.sectionCount} · 문단 ${extracted.paragraphCount} · 표 ${extracted.tableCount}${hasLocalText ? ' · 원문 뷰어 가능' : ''}`;
+            extractedFullText = extracted.text;
+            statsSummary = `구역 ${extracted.sectionCount} · 문단 ${extracted.paragraphCount} · 표 ${extracted.tableCount}`;
+          } else if (isDocx) {
+            setUploadProgressText(`[${file.name}] DOCX 문단 및 표 구조 추출 중...`);
+            const extracted = await extractTextFromDocx(file, file.name);
+            extractedFullText = extracted.text;
+            statsSummary = `DOCX 문단 ${extracted.unitCount} · 표 ${extracted.tableCount}`;
+          } else if (isXlsx) {
+            setUploadProgressText(`[${file.name}] XLSX 시트·단가표 마크다운 변환 중...`);
+            const extracted = await extractTextFromXlsx(file, file.name);
+            extractedFullText = extracted.text;
+            statsSummary = `XLSX 시트 ${extracted.unitCount} · 표 ${extracted.tableCount}`;
           } else if (isPdf) {
-            setUploadProgressText(`[${file.name}] 로컬 PDF 미리보기 캐시 준비 중...`);
+            setUploadProgressText(`[${file.name}] 로컬 PDF 미리보기 캐시 및 PII 사전 검사 중...`);
             const buffer = await file.arrayBuffer();
-            hasLocalPdf = await saveLocalPdfBuffer(docId, buffer);
-            uploadBlob = new Blob([buffer], { type: 'application/pdf' });
-            statsSummary = hasLocalPdf ? 'PDF 원문 · 페이지 미리보기 가능' : 'PDF 원문';
+            // Lightweight PII pre-scan on first 12 pages of PDF
+            let pdfSampleText = '';
+            try {
+              const pdfjs = await import('pdfjs-dist');
+              pdfjs.GlobalWorkerOptions.workerSrc = new URL(
+                'pdfjs-dist/build/pdf.worker.min.mjs',
+                import.meta.url
+              ).toString();
+              const pdf = await pdfjs.getDocument({ data: buffer.slice(0) }).promise;
+              const pagesToScan = Math.min(pdf.numPages, 12);
+              const chunks: string[] = [];
+              for (let p = 1; p <= pagesToScan; p += 1) {
+                const page = await pdf.getPage(p);
+                const content = await page.getTextContent();
+                chunks.push(content.items.map((it) => ('str' in it ? it.str : '')).join(' '));
+              }
+              pdfSampleText = chunks.join('\n');
+            } catch {
+              // Ignore PDF text scan errors on scanned image PDFs
+            }
+
+            const pdfPii = pdfSampleText ? scanAndSanitizePii(pdfSampleText) : null;
+            if (pdfPii?.hasPii && onRequestPiiReview) {
+              const decision = await onRequestPiiReview({
+                fileName: file.name,
+                targetLabel: '규정집 서고',
+                canAutoMask: false,
+                scanResult: pdfPii,
+              });
+              if (decision === 'cancel') {
+                setDocuments((prev) => prev.filter((d) => d.id !== docId));
+                continue;
+              }
+              if (decision === 'mask_and_upload') {
+                extractedFullText = `[문서명: ${file.name} / 비식별 마스킹 텍스트]\n\n${pdfPii.sanitizedText}`;
+                statsSummary = 'PDF 비식별 마스킹 텍스트 업로드';
+              }
+            }
+
+            if (!extractedFullText) {
+              hasLocalPdf = await saveLocalPdfBuffer(docId, buffer);
+              uploadBlob = new Blob([buffer], { type: 'application/pdf' });
+              statsSummary = hasLocalPdf ? 'PDF 원문 · 페이지 미리보기 가능' : 'PDF 원문';
+            }
           } else {
-            const rawText = await file.text();
-            extractedPreview = rawText.slice(0, 400);
-            hasLocalText = await saveLocalTextDocument(docId, rawText);
-            uploadBlob = new Blob([rawText], { type: 'text/plain;charset=utf-8' });
-            statsSummary = `${rawText.length.toLocaleString()}자 텍스트${hasLocalText ? ' · 원문 뷰어 가능' : ''}`;
+            extractedFullText = await file.text();
+            statsSummary = `${extractedFullText.length.toLocaleString()}자 텍스트`;
+          }
+
+          // Pre-upload PII scan for extracted text formats (HWPX/DOCX/XLSX/TXT)
+          if (extractedFullText !== null) {
+            const piiScan = scanAndSanitizePii(extractedFullText);
+            if (piiScan.hasPii && onRequestPiiReview) {
+              const decision = await onRequestPiiReview({
+                fileName: file.name,
+                targetLabel: '규정집 서고',
+                canAutoMask: true,
+                scanResult: piiScan,
+              });
+              if (decision === 'cancel') {
+                setDocuments((prev) => prev.filter((d) => d.id !== docId));
+                continue;
+              }
+              if (decision === 'mask_and_upload') {
+                extractedFullText = piiScan.sanitizedText;
+                statsSummary = `${statsSummary ?? ''} · PII 비식별화 적용`;
+              }
+            }
+
+            uploadBlob = new Blob([extractedFullText], { type: 'text/plain;charset=utf-8' });
+            extractedPreview = extractedFullText.slice(0, 400);
+            hasLocalText = await saveLocalTextDocument(docId, extractedFullText);
+            if (hasLocalText) {
+              statsSummary = `${statsSummary ? `${statsSummary} · ` : ''}원문 뷰어 가능`;
+            }
           }
 
           let remoteDocumentName: string | undefined;
 
-          if (settings.apiKey.trim()) {
+          if (hasActiveAiCredential(settings)) {
             setUploadProgressText(`[${file.name}] 학교 규정집 Store 확인 중...`);
             currentStoreName = await ensureSchoolStore(
               settings.apiKey,
@@ -283,7 +396,13 @@ export function useRegulationVault({
         }
       }
     },
-    [documents, settings.apiKey, settings.fileSearchStoreName, settings.schoolName, onStoreNameChange]
+    [
+      documents,
+      settings,
+      onStoreNameChange,
+      onLegacyHwpDetected,
+      onRequestPiiReview,
+    ]
   );
 
   const toggleDocumentSelection = useCallback((docId: string) => {
@@ -294,10 +413,14 @@ export function useRegulationVault({
 
   const deleteDocument = useCallback(
     async (docId: string) => {
+      if (!canManageVaultDocuments(settings)) {
+        setUploadError('일반 교사(읽기 전용) 모드에서는 규정집을 삭제할 수 없습니다.');
+        return;
+      }
       const target = documents.find((d) => d.id === docId);
       if (!target) return;
 
-      if (target.remoteDocumentName && settings.apiKey.trim()) {
+      if (target.remoteDocumentName && hasActiveAiCredential(settings)) {
         try {
           await deleteRegulationFromStore(settings.apiKey, target.remoteDocumentName);
         } catch {
@@ -313,7 +436,7 @@ export function useRegulationVault({
 
       setDocuments((prev) => prev.filter((d) => d.id !== docId));
     },
-    [documents, settings.apiKey]
+    [documents, settings]
   );
 
   const loadSampleDocuments = useCallback(() => {

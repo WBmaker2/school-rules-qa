@@ -5,9 +5,12 @@ import {
   Cloud,
   Database,
   FileCode2,
+  FileSpreadsheet,
   FileText,
   FolderPlus,
+  GitCompare,
   Loader2,
+  Lock,
   RefreshCw,
   Sparkles,
   Trash2,
@@ -27,6 +30,7 @@ interface RegulationVaultPanelProps {
   remoteStores: RemoteFileSearchStoreInfo[];
   activeStoreName: string | null;
   hasApiKey: boolean;
+  canManageVault?: boolean;
   isSyncingCloud: boolean;
   cloudSyncMessage: string | null;
   quotaStatus: QuotaStatus;
@@ -44,6 +48,7 @@ interface RegulationVaultPanelProps {
   onDeleteDocument: (docId: string) => Promise<void>;
   onLoadSamples: () => void;
   onOpenAuditModal?: () => void;
+  onOpenDiffModal?: () => void;
   onCloseDrawer?: () => void;
 }
 
@@ -52,6 +57,7 @@ export function RegulationVaultPanel({
   remoteStores,
   activeStoreName,
   hasApiKey,
+  canManageVault = true,
   isSyncingCloud,
   cloudSyncMessage,
   quotaStatus,
@@ -65,6 +71,7 @@ export function RegulationVaultPanel({
   onDeleteDocument,
   onLoadSamples,
   onOpenAuditModal,
+  onOpenDiffModal,
   onCloseDrawer,
 }: RegulationVaultPanelProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -110,12 +117,23 @@ export function RegulationVaultPanel({
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          {onOpenDiffModal && (
+            <button
+              type="button"
+              onClick={onOpenDiffModal}
+              title="구버전 vs 신버전 규정집 자체 비교 (학년도 Diff)"
+              className="inline-flex items-center gap-0.5 rounded-md border border-blue-200 bg-blue-50 px-1.5 py-1 text-[10px] font-bold text-blue-800 transition hover:bg-blue-100"
+            >
+              <GitCompare className="h-3 w-3" />
+              <span>비교</span>
+            </button>
+          )}
           {onOpenAuditModal && (
             <button
               type="button"
               onClick={onOpenAuditModal}
               title="선택된 규정집과 교육청 공지 전체 상충 조항 일괄 감사"
-              className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-1.5 py-1 text-[10px] font-bold text-indigo-800 transition hover:bg-indigo-100"
+              className="inline-flex items-center gap-0.5 rounded-md border border-indigo-200 bg-indigo-50 px-1.5 py-1 text-[10px] font-bold text-indigo-800 transition hover:bg-indigo-100"
             >
               <ClipboardCheck className="h-3 w-3" />
               <span>감사</span>
@@ -196,45 +214,52 @@ export function RegulationVaultPanel({
           </select>
         </div>
 
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDragging(true);
-          }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={handleDrop}
-          className={`rounded-xl border border-dashed p-2.5 text-center transition ${
-            isDragging
-              ? 'border-blue-500 bg-blue-50'
-              : 'border-slate-300 bg-slate-50/70 hover:border-blue-400 hover:bg-blue-50/30'
-          }`}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".pdf,.hwpx,.txt,.md"
-            multiple
-            onChange={handleFileChange}
-            className="hidden"
-            data-testid="regulation-file-input"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={Boolean(uploadProgressText)}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-800 hover:text-blue-900 disabled:opacity-50"
+        {!canManageVault ? (
+          <div className="flex items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-[11px] font-medium text-indigo-900">
+            <Lock className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+            <span>학교 공동 운영(일반 교사 읽기 전용) — 관리자 서고를 안전하게 보호 중입니다.</span>
+          </div>
+        ) : (
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={handleDrop}
+            className={`rounded-xl border border-dashed p-2.5 text-center transition ${
+              isDragging
+                ? 'border-blue-500 bg-blue-50'
+                : 'border-slate-300 bg-slate-50/70 hover:border-blue-400 hover:bg-blue-50/30'
+            }`}
           >
-            {uploadProgressText ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Upload className="h-3.5 w-3.5" />
-            )}
-            <span>규정집 추가 (PDF · HWPX)</span>
-          </button>
-          <p className="mt-0.5 text-[10px] text-slate-500">
-            드래그 앤 드롭 · 병합 셀 포함 HWPX 표 자동 변환
-          </p>
-        </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".pdf,.hwpx,.docx,.xlsx,.txt,.md,.hwp"
+              multiple
+              onChange={handleFileChange}
+              className="hidden"
+              data-testid="regulation-file-input"
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={Boolean(uploadProgressText)}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-800 hover:text-blue-900 disabled:opacity-50"
+            >
+              {uploadProgressText ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Upload className="h-3.5 w-3.5" />
+              )}
+              <span>규정집 추가 (PDF·HWPX·DOCX·XLSX)</span>
+            </button>
+            <p className="mt-0.5 text-[10px] text-slate-500">
+              드래그 앤 드롭 · 표 자동 변환 · 업로드 전 PII 자동 검사
+            </p>
+          </div>
+        )}
 
         {/* Upload / Sync Feedback */}
         {uploadProgressText && (
@@ -342,8 +367,10 @@ export function RegulationVaultPanel({
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
-                    {doc.originalFormat === 'hwpx' ? (
+                    {doc.originalFormat === 'hwpx' || doc.originalFormat === 'docx' ? (
                       <FileCode2 className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                    ) : doc.originalFormat === 'xlsx' ? (
+                      <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
                     ) : (
                       <FileText className="h-3.5 w-3.5 shrink-0 text-rose-600" />
                     )}
@@ -392,14 +419,16 @@ export function RegulationVaultPanel({
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => void onDeleteDocument(doc.id)}
-                  aria-label={`${doc.displayName} 삭제`}
-                  className="rounded p-1 text-slate-400 opacity-60 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                {canManageVault && (
+                  <button
+                    type="button"
+                    onClick={() => void onDeleteDocument(doc.id)}
+                    aria-label={`${doc.displayName} 삭제`}
+                    className="rounded p-1 text-slate-400 opacity-60 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </li>
             ))}
           </ul>
