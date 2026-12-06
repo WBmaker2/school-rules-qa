@@ -42,6 +42,66 @@ async function createSampleHwpxBuffer(): Promise<Uint8Array> {
   return zip.generateAsync({ type: 'uint8array' });
 }
 
+async function createMergedCellHwpxBuffer(): Promise<Uint8Array> {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/hwp+zip', { compression: 'STORE' });
+
+  const section0 = `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>
+<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+  <hp:p id="1" paraPrIDRef="0">
+    <hp:run charPrIDRef="0">
+      <hp:tbl id="20" rowCnt="4" colCnt="3">
+        <hp:tr>
+          <hp:tc>
+            <hp:subList><hp:p><hp:run><hp:t>구분</hp:t></hp:run></hp:p></hp:subList>
+            <hp:cellAddr colAddr="0" rowAddr="0"/>
+            <hp:cellSpan colSpan="1" rowSpan="1"/>
+          </hp:tc>
+          <hp:tc>
+            <hp:subList><hp:p><hp:run><hp:t>세부 기준 (통합 헤더)</hp:t></hp:run></hp:p></hp:subList>
+            <hp:cellAddr colAddr="1" rowAddr="0"/>
+            <hp:cellSpan colSpan="2" rowSpan="1"/>
+          </hp:tc>
+        </hp:tr>
+        <hp:tr>
+          <hp:tc>
+            <hp:subList><hp:p><hp:run><hp:t>출석인정 결석</hp:t></hp:run></hp:p></hp:subList>
+            <hp:cellAddr colAddr="0" rowAddr="1"/>
+            <hp:cellSpan colSpan="1" rowSpan="2"/>
+          </hp:tc>
+          <hp:tc>
+            <hp:subList><hp:p><hp:run><hp:t>법정감염병 등교중지</hp:t></hp:run></hp:p></hp:subList>
+            <hp:cellAddr colAddr="1" rowAddr="1"/>
+            <hp:cellSpan colSpan="1" rowSpan="1"/>
+          </hp:tc>
+          <hp:tc>
+            <hp:subList><hp:p><hp:run><hp:t>100%</hp:t></hp:run></hp:p></hp:subList>
+            <hp:cellAddr colAddr="2" rowAddr="1"/>
+            <hp:cellSpan colSpan="1" rowSpan="1"/>
+          </hp:tc>
+        </hp:tr>
+        <hp:tr>
+          <hp:tc>
+            <hp:subList><hp:p><hp:run><hp:t>경조사 결석</hp:t></hp:run></hp:p></hp:subList>
+            <hp:cellAddr colAddr="1" rowAddr="2"/>
+            <hp:cellSpan colSpan="1" rowSpan="1"/>
+          </hp:tc>
+          <hp:tc>
+            <hp:subList><hp:p><hp:run><hp:t>100%</hp:t></hp:run></hp:p></hp:subList>
+            <hp:cellAddr colAddr="2" rowAddr="2"/>
+            <hp:cellSpan colSpan="1" rowSpan="1"/>
+          </hp:tc>
+        </hp:tr>
+      </hp:tbl>
+      <hp:t/>
+    </hp:run>
+  </hp:p>
+</hs:sec>`;
+
+  zip.file('Contents/section0.xml', section0);
+  return zip.generateAsync({ type: 'uint8array' });
+}
+
 describe('hwpxTextExtractor', () => {
   it('extracts paragraphs, article headers, and multi-column tables as Markdown pipe tables', async () => {
     const hwpxBytes = await createSampleHwpxBuffer();
@@ -59,6 +119,17 @@ describe('hwpxTextExtractor', () => {
     expect(result.text).toContain('| --- | --- | --- |');
     expect(result.text).toContain('| 법정감염병 등교중지 | 100% | 의사 진단서 |');
     expect(result.text).toContain('| 일반 병결 | 80% | 진료확인서 |');
+  });
+
+  it('resolves colSpan and rowSpan merged cells without shifting columns', async () => {
+    const hwpxBytes = await createMergedCellHwpxBuffer();
+    const result = await extractTextFromHwpx(hwpxBytes, '경북_공지_병합표.hwpx');
+
+    expect(result.tableCount).toBe(1);
+    expect(result.text).toContain('| 구분 | 세부 기준 (통합 헤더) |  |');
+    expect(result.text).toContain('| 출석인정 결석 | 법정감염병 등교중지 | 100% |');
+    // Second row inherits rowSpan category "출석인정 결석" in column 0 without shifting "경조사 결석"
+    expect(result.text).toContain('| 출석인정 결석 | 경조사 결석 | 100% |');
   });
 
   it('throws a clear error when section XML is missing', async () => {

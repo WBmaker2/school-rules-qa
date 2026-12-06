@@ -7,13 +7,20 @@ import {
   FileSpreadsheet,
   FileText,
   KeyRound,
+  Package,
   PanelRight,
   Printer,
   RotateCcw,
   Sparkles,
   Check,
 } from 'lucide-react';
-import type { AppSettings, ChatMessage, SessionTokenStats } from '../types/rulesQa';
+import type {
+  AppSettings,
+  ChatMessage,
+  HwpxApprovalMode,
+  HwpxExportOptions,
+  SessionTokenStats,
+} from '../types/rulesQa';
 import { GEMINI_MODEL } from '../services/gemini/geminiClient';
 
 interface HeaderBarProps {
@@ -22,6 +29,8 @@ interface HeaderBarProps {
   messages: ChatMessage[];
   activeMessage: ChatMessage | null;
   onOpenApiKeyModal: () => void;
+  onOpenOnboardingModal: () => void;
+  onUpdateHwpxOptions: (patch: Partial<HwpxExportOptions>) => void;
   onExportSingleHwpx: () => Promise<void>;
   onExportSessionHwpx: () => Promise<void>;
   onCopyMarkdown: () => Promise<void>;
@@ -37,6 +46,8 @@ export function HeaderBar({
   messages,
   activeMessage,
   onOpenApiKeyModal,
+  onOpenOnboardingModal,
+  onUpdateHwpxOptions,
   onExportSingleHwpx,
   onExportSessionHwpx,
   onCopyMarkdown,
@@ -144,13 +155,25 @@ export function HeaderBar({
           <button
             type="button"
             onClick={onResetSession}
-            className="hidden items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 sm:inline-flex"
-            title="현재 Q&A 세션 및 대화 문맥 초기화"
+            className="hidden items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 md:inline-flex"
+            title="현재 세션 대화 초기화"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            새 세션
+            초기화
           </button>
         )}
+
+        {/* Onboarding Pack Button */}
+        <button
+          type="button"
+          onClick={onOpenOnboardingModal}
+          data-testid="onboarding-pack-btn"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-teal-300 hover:bg-teal-50 hover:text-teal-900"
+          title="경상북도교육청 표준 팩 적용 및 학교 설정 JSON 공유"
+        >
+          <Package className="h-3.5 w-3.5 text-teal-700" />
+          <span className="hidden sm:inline">온보딩 팩</span>
+        </button>
 
         {/* API Key Button */}
         <button
@@ -189,15 +212,51 @@ export function HeaderBar({
           {exportOpen && (
             <div
               role="menu"
-              className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg ring-1 ring-black/5"
+              className="absolute right-0 mt-1.5 w-72 rounded-xl border border-slate-200 bg-white p-2 shadow-lg ring-1 ring-black/5"
             >
+              {/* HWPX Formatting Options */}
+              <div className="mb-2 rounded-lg border border-slate-100 bg-slate-50 p-2.5 text-[11px]">
+                <div className="font-bold text-slate-700">HWPX 공문 서식 옵션</div>
+                <div className="mt-1.5 flex items-center gap-1">
+                  {(['3col', '4col', 'none'] as HwpxApprovalMode[]).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => onUpdateHwpxOptions({ approvalMode: mode })}
+                      className={`flex-1 rounded-md border px-1.5 py-1 text-[10px] font-semibold transition ${
+                        settings.hwpxApprovalMode === mode
+                          ? 'border-blue-600 bg-blue-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      {mode === '3col'
+                        ? '결재 3칸'
+                        : mode === '4col'
+                          ? '결재 4칸'
+                          : '결재 없음'}
+                    </button>
+                  ))}
+                </div>
+                <label className="mt-2 flex cursor-pointer items-center gap-1.5 text-[10px] font-medium text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={settings.hwpxIncludePageNumbers}
+                    onChange={(e) =>
+                      onUpdateHwpxOptions({ includePageNumbers: e.target.checked })
+                    }
+                    className="h-3 w-3 rounded border-slate-300 text-blue-700"
+                  />
+                  <span>하단 바닥글 쪽 번호 자동 표시</span>
+                </label>
+              </div>
+
               <button
                 type="button"
                 role="menuitem"
                 data-testid="export-single-hwpx-btn"
                 disabled={!activeMessage?.answer}
                 onClick={() => handleAction(onExportSingleHwpx)}
-                className="flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition hover:bg-blue-50 disabled:opacity-40"
+                className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition hover:bg-blue-50 disabled:opacity-40"
               >
                 <FileText className="mt-0.5 h-4 w-4 shrink-0 text-blue-700" />
                 <div>
@@ -213,7 +272,7 @@ export function HeaderBar({
                 role="menuitem"
                 data-testid="export-session-hwpx-btn"
                 onClick={() => handleAction(onExportSessionHwpx)}
-                className="flex w-full items-start gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition hover:bg-blue-50"
+                className="flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition hover:bg-blue-50"
               >
                 <FileSpreadsheet className="mt-0.5 h-4 w-4 shrink-0 text-indigo-700" />
                 <div>
@@ -221,7 +280,7 @@ export function HeaderBar({
                     세션 FAQ 인수인계집 (.hwpx)
                   </div>
                   <div className="text-[11px] text-slate-500">
-                    전체 {qaAnswerCount}건 목차 + 페이지 나누기 수록
+                    현재 세션 {qaAnswerCount}건 목차 + 페이지 나누기 수록
                   </div>
                 </div>
               </button>
@@ -232,7 +291,7 @@ export function HeaderBar({
                 type="button"
                 role="menuitem"
                 onClick={() => handleAction(onPrintA4)}
-                className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-50"
               >
                 <Printer className="h-4 w-4 shrink-0 text-slate-500" />
                 <span>A4 인쇄 / PDF 저장</span>
@@ -242,7 +301,7 @@ export function HeaderBar({
                 type="button"
                 role="menuitem"
                 onClick={() => handleAction(onCopyMarkdown, true)}
-                className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-50"
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-slate-700 transition hover:bg-slate-50"
               >
                 {copiedMd ? (
                   <Check className="h-4 w-4 shrink-0 text-emerald-600" />

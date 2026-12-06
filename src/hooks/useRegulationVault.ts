@@ -3,10 +3,13 @@ import type {
   AppSettings,
   RegulationCategory,
   RegulationDocument,
+  RemoteFileSearchStoreInfo,
 } from '../types/rulesQa';
 import {
   deleteRegulationFromStore,
   ensureSchoolStore,
+  listFileSearchStores,
+  syncStoreDocuments,
   uploadRegulationToStore,
 } from '../services/gemini/fileSearchService';
 import { formatGeminiError } from '../services/gemini/geminiClient';
@@ -21,7 +24,7 @@ import {
 
 export interface UseRegulationVaultParams {
   settings: AppSettings;
-  onStoreNameChange: (storeName: string) => void;
+  onStoreNameChange: (storeName: string | null) => void;
 }
 
 export function useRegulationVault({
@@ -29,6 +32,9 @@ export function useRegulationVault({
   onStoreNameChange,
 }: UseRegulationVaultParams) {
   const [documents, setDocuments] = useState<RegulationDocument[]>(() => loadDocuments());
+  const [remoteStores, setRemoteStores] = useState<RemoteFileSearchStoreInfo[]>([]);
+  const [isSyncingCloud, setIsSyncingCloud] = useState(false);
+  const [cloudSyncMessage, setCloudSyncMessage] = useState<string | null>(null);
   const [uploadProgressText, setUploadProgressText] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [quotaWarning, setQuotaWarning] = useState<string | null>(null);
@@ -40,6 +46,85 @@ export function useRegulationVault({
   const quotaStatus = useMemo(
     () => calculateQuotaStatus(documents.map((d) => d.sizeBytes)),
     [documents]
+  );
+
+  const syncFromCloudStore = useCallback(
+    async (storeNameOverride?: string) => {
+      if (!settings.apiKey.trim()) {
+        setUploadError('클라우드 Store 동기화를 사용하려면 먼저 상단에서 API 키를 설정해 주세요.');
+        return { syncedCount: 0, storeName: null as string | null };
+      }
+
+      setIsSyncingCloud(true);
+      setUploadError(null);
+      setCloudSyncMessage('클라우드 규정집 Store 목록을 조회 중입니다...');
+
+      try {
+        const stores = await listFileSearchStores(settings.apiKey);
+        setRemoteStores(stores);
+
+        let targetStoreName = storeNameOverride ?? settings.fileSearchStoreName;
+
+        if (!targetStoreName && stores.length > 0) {
+          const matchedBySchool = stores.find((s) =>
+            s.displayName.includes(settings.schoolName || '')
+          );
+          targetStoreName = (matchedBySchool ?? stores[0]).name;
+        }
+
+        if (!targetStoreName) {
+          setCloudSyncMessage('연결된 클라우드 Store가 없습니다. 첫 규정집 업로드 시 자동 생성됩니다.');
+          return { syncedCount: 0, storeName: null };
+        }
+
+        if (targetStoreName !== settings.fileSearchStoreName) {
+          onStoreNameChange(targetStoreName);
+        }
+
+        const remoteDocs = await syncStoreDocuments(settings.apiKey, targetStoreName);
+
+        setDocuments((prev) => {
+          const prevByRemoteName = new Map(
+            prev
+              .filter((d) => d.remoteDocumentName)
+              .map((d) => [d.remoteDocumentName!, d])
+          );
+
+          const mergedRemote: RegulationDocument[] = remoteDocs.map((rDoc) => {
+            const existing = rDoc.remoteDocumentName
+              ? prevByRemoteName.get(rDoc.remoteDocumentName)
+              : undefined;
+            if (!existing) return rDoc;
+            return {
+              ...rDoc,
+              id: existing.id,
+              selected: existing.selected,
+              hasLocalPdf: existing.hasLocalPdf,
+              extractedTextPreview: existing.extractedTextPreview,
+              statsSummary: existing.hasLocalPdf
+                ? '클라우드 동기화 · 로컬 PDF 미리보기 가능'
+                : rDoc.statsSummary,
+            };
+          });
+
+          // Preserve local-only sample or unindexed documents so nothing is silently lost
+          const localOnly = prev.filter((d) => !d.remoteDocumentName && !d.syncedFromCloud);
+          return [...mergedRemote, ...localOnly];
+        });
+
+        const msg = `클라우드 동기화 완료 (${remoteDocs.length}건 복원)`;
+        setCloudSyncMessage(msg);
+        return { syncedCount: remoteDocs.length, storeName: targetStoreName };
+      } catch (error) {
+        const errMsg = formatGeminiError(error);
+        setUploadError(`클라우드 동기화 오류: ${errMsg}`);
+        setCloudSyncMessage(null);
+        return { syncedCount: 0, storeName: null };
+      } finally {
+        setIsSyncingCloud(false);
+      }
+    },
+    [settings.apiKey, settings.fileSearchStoreName, settings.schoolName, onStoreNameChange]
   );
 
   const uploadFiles = useCallback(
@@ -108,7 +193,7 @@ export function useRegulationVault({
           let hasLocalPdf = false;
 
           if (isHwpx) {
-            setUploadProgressText(`[${file.name}] HWPX 문단 및 표 구조 추출 중...`);
+            setUploadProgressText(`[${file.name}] HWPX 문단 및 병합 표 구조 추출 중...`);
             const extracted = await extractTextFromHwpx(file, file.name);
             uploadBlob = new Blob([extracted.text], { type: 'text/plain;charset=utf-8' });
             extractedPreview = extracted.preview;
@@ -262,6 +347,9 @@ export function useRegulationVault({
 
   return {
     documents,
+    remoteStores,
+    isSyncingCloud,
+    cloudSyncMessage,
     quotaStatus,
     uploadProgressText,
     uploadError,
@@ -269,7 +357,9 @@ export function useRegulationVault({
     clearUploadFeedback: () => {
       setUploadError(null);
       setQuotaWarning(null);
+      setCloudSyncMessage(null);
     },
+    syncFromCloudStore,
     uploadFiles,
     toggleDocumentSelection,
     deleteDocument,

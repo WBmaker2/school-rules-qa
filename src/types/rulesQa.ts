@@ -15,6 +15,8 @@ export const REGULATION_CATEGORIES: RegulationCategory[] = [
   '기타',
 ];
 
+export type SessionCategory = RegulationCategory | '전체';
+
 export type RegulationIndexStatus = 'indexing' | 'ready' | 'error';
 
 export interface RegulationDocument {
@@ -37,6 +39,17 @@ export interface RegulationDocument {
   statsSummary?: string;
   /** Whether a local PDF binary is cached in IndexedDB for side-panel page preview */
   hasLocalPdf?: boolean;
+  /** Whether synced from cloud File Search Store */
+  syncedFromCloud?: boolean;
+}
+
+export interface RemoteFileSearchStoreInfo {
+  name: string;
+  displayName: string;
+  embeddingModel?: string;
+  activeDocumentsCount: number;
+  sizeBytes?: number;
+  createTime?: string;
 }
 
 export type NoticeFetchStatus = 'idle' | 'success' | 'error' | 'paywall' | 'unsafe';
@@ -116,6 +129,24 @@ export interface BranchASchoolRuleExtract {
   missingReason?: string | null;
 }
 
+export interface RevisionComparisonRow {
+  articleRef: string;
+  currentClause: string;
+  proposedClause: string;
+  revisionReason: string;
+  basisNotice: string;
+}
+
+export interface RevisionDraft {
+  regulationName: string;
+  committeeName: string;
+  effectiveDateProposal: string;
+  summaryReason: string;
+  rows: RevisionComparisonRow[];
+  generatedAt: string;
+  isDemo?: boolean;
+}
+
 export interface FileCitationItem {
   id: string;
   fileName: string;
@@ -159,6 +190,8 @@ export interface PipelineStepState {
   mode: QaMode;
   message: string;
   rateLimitFallbackUsed?: boolean;
+  thoughtSummary?: string;
+  streamingActive?: boolean;
 }
 
 export interface TokenUsageMetrics {
@@ -196,6 +229,17 @@ export interface ChatMessage {
   isDemoResponse?: boolean;
   errorMessage?: string;
   checkedSteps?: Record<number, boolean>;
+  thoughtSummary?: string;
+}
+
+export interface QaSession {
+  id: string;
+  title: string;
+  category: SessionCategory;
+  createdAt: string;
+  updatedAt: string;
+  messages: ChatMessage[];
+  stats: SessionTokenStats;
 }
 
 export interface ActiveCitationSelection {
@@ -204,10 +248,40 @@ export interface ActiveCitationSelection {
   index: number;
 }
 
+export type HwpxApprovalMode = 'none' | '3col' | '4col';
+
+export interface HwpxExportOptions {
+  approvalMode: HwpxApprovalMode;
+  includePageNumbers: boolean;
+}
+
+export interface PresetQuestionItem {
+  category: string;
+  text: string;
+}
+
+export interface SchoolOnboardingPack {
+  schemaVersion: '1.0';
+  packName: string;
+  regionName: string;
+  schoolName: string;
+  exportedAt: string;
+  notices: Array<{
+    url: string;
+    label: string;
+    selected?: boolean;
+    fallbackText?: string;
+  }>;
+  presetQuestions: PresetQuestionItem[];
+}
+
 export interface AppSettings {
   schoolName: string;
   apiKey: string;
   fileSearchStoreName: string | null;
   enableWebSearchFallback: boolean;
   deepVerifyMode: boolean;
+  hwpxApprovalMode: HwpxApprovalMode;
+  hwpxIncludePageNumbers: boolean;
+  customPresets: PresetQuestionItem[];
 }

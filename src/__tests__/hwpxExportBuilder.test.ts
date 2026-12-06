@@ -1,7 +1,11 @@
 import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
-import type { ChatMessage } from '../types/rulesQa';
-import { buildSessionFaqHwpx, buildSingleQaHwpx } from '../services/hwpx/hwpxExportBuilder';
+import type { ChatMessage, RevisionDraft } from '../types/rulesQa';
+import {
+  buildRevisionComparisonHwpx,
+  buildSessionFaqHwpx,
+  buildSingleQaHwpx,
+} from '../services/hwpx/hwpxExportBuilder';
 import { A4_CONTENT_WIDTH } from '../services/hwpx/templates/qaSectionXml';
 
 function readFirstZipLocalHeader(bytes: Uint8Array): {
@@ -23,6 +27,22 @@ function assertWellFormedXml(xmlString: string): Document {
   const errors = doc.getElementsByTagName('parsererror');
   expect(errors.length).toBe(0);
   return doc;
+}
+
+function assertAllTableRowWidthsMatchA4(sectionDoc: Document): number {
+  const tables = sectionDoc.getElementsByTagName('hp:tbl');
+  for (let t = 0; t < tables.length; t += 1) {
+    const rows = tables[t].getElementsByTagName('hp:tr');
+    for (let r = 0; r < rows.length; r += 1) {
+      const cellSzs = rows[r].getElementsByTagName('hp:cellSz');
+      let sum = 0;
+      for (let c = 0; c < cellSzs.length; c += 1) {
+        sum += Number(cellSzs[c].getAttribute('width'));
+      }
+      expect(sum).toBe(A4_CONTENT_WIDTH);
+    }
+  }
+  return tables.length;
 }
 
 const sampleMessage: ChatMessage = {
@@ -47,8 +67,8 @@ const sampleMessage: ChatMessage = {
     ],
     officeNoticeRefs: [
       {
-        noticeTitle: '2026 학업성적관리 지침 개정 & 유의사항',
-        url: 'https://www.sen.go.kr/board/view.do?boardId=notice&seq=2026&mode=read',
+        noticeTitle: '경상북도교육청 2026 학업성적관리 지침 개정 & 유의사항',
+        url: 'https://www.gbe.kr/main/na/ntt/selectNttList.do?mi=3626&bbsId=1887',
         effectiveDate: '2026-03-01',
         exactQuote: '법정감염병 등교중지는 출석인정 결석(100%)으로 처리한다.',
         keyChange: '독감 등 법정감염병 100% 인정',
@@ -76,22 +96,37 @@ const sampleMessage: ChatMessage = {
   urlCitations: [
     {
       id: 'uc-1',
-      title: '2026 학업성적관리 지침 개정',
-      url: 'https://www.sen.go.kr/board/view.do?boardId=notice&seq=2026&mode=read',
+      title: '경상북도교육청 2026 학업성적관리 지침 개정',
+      url: 'https://www.gbe.kr/main/na/ntt/selectNttList.do?mi=3626&bbsId=1887',
     },
   ],
 };
 
-describe('hwpxExportBuilder', () => {
-  it('builds a valid single Q&A HWPX with uncompressed first mimetype entry, escaped XML, and A4 table widths', async () => {
-    const result = await buildSingleQaHwpx(sampleMessage, '한빛중학교');
+const sampleRevisionDraft: RevisionDraft = {
+  regulationName: '경북 한빛중학교 학업성적관리규정',
+  committeeName: '학업성적관리위원회',
+  effectiveDateProposal: '2026년 3월 1일',
+  summaryReason: '경상북도교육청 시행지침 개정 사항 반영',
+  rows: [
+    {
+      articleRef: '제14조 제2항',
+      currentClause: '질병 결시 시 80% 인정점을 부여한다.',
+      proposedClause: '일반 질병 결시 시 80%, 법정감염병 등교중지 시 100% 인정점을 부여한다.',
+      revisionReason: '법정감염병 출석인정 결석 100% 인정 기준 명문화',
+      basisNotice: '경상북도교육청 2026 학업성적관리 시행지침',
+    },
+  ],
+  generatedAt: '2026-03-15T09:30:00.000Z',
+};
 
-    // 1) Raw ZIP check: first entry is mimetype with STORE (method 0)
+describe('hwpxExportBuilder', () => {
+  it('builds a valid single Q&A HWPX with uncompressed mimetype, default 3-col approval box, footer page numbers, and A4 table widths', async () => {
+    const result = await buildSingleQaHwpx(sampleMessage, '경북 한빛중학교');
+
     const header = readFirstZipLocalHeader(result.bytes);
     expect(header.fileName).toBe('mimetype');
     expect(header.compressionMethod).toBe(0);
 
-    // 2) Reopen with JSZip and validate all required OWPML XML files
     const zip = await JSZip.loadAsync(result.bytes);
     expect(await zip.file('mimetype')?.async('string')).toBe('application/hwp+zip');
     expect(zip.file('Preview/PrvText.txt')).toBeTruthy();
@@ -112,27 +147,41 @@ describe('hwpxExportBuilder', () => {
       assertWellFormedXml(content!);
     }
 
-    // 3) Verify URL ampersands and angle brackets were properly XML-escaped
     const sectionXml = (await zip.file('Contents/section0.xml')?.async('string'))!;
-    expect(sectionXml).toContain('boardId=notice&amp;seq=2026&amp;mode=read');
+    expect(sectionXml).toContain('mi=3626&amp;bbsId=1887');
     expect(sectionXml).toContain('&lt;독감 &amp; 감기&gt;');
+    // Default 3-col approval box (담당 · 교감 · 교장, no 부장)
+    expect(sectionXml).toContain('<hp:t>담당</hp:t>');
+    expect(sectionXml).toContain('<hp:t>교감</hp:t>');
+    expect(sectionXml).toContain('<hp:t>교장</hp:t>');
+    expect(sectionXml).not.toContain('<hp:t>부장</hp:t>');
+    // Default footer page number
+    expect(sectionXml).toContain('numType="PAGE"');
 
-    // 4) Verify every table row's cell widths sum to A4_CONTENT_WIDTH (48190)
     const sectionDoc = assertWellFormedXml(sectionXml);
-    const tables = sectionDoc.getElementsByTagName('hp:tbl');
-    expect(tables.length).toBeGreaterThanOrEqual(3);
+    expect(assertAllTableRowWidthsMatchA4(sectionDoc)).toBeGreaterThanOrEqual(4);
+  });
 
-    for (let t = 0; t < tables.length; t += 1) {
-      const rows = tables[t].getElementsByTagName('hp:tr');
-      for (let r = 0; r < rows.length; r += 1) {
-        const cellSzs = rows[r].getElementsByTagName('hp:cellSz');
-        let sum = 0;
-        for (let c = 0; c < cellSzs.length; c += 1) {
-          sum += Number(cellSzs[c].getAttribute('width'));
-        }
-        expect(sum).toBe(A4_CONTENT_WIDTH);
-      }
-    }
+  it('builds a 3-column revision comparison HWPX (신·구조문대비표) with optional 4-col approval box', async () => {
+    const result = await buildRevisionComparisonHwpx(sampleRevisionDraft, '경북 한빛중학교', {
+      approvalMode: '4col',
+      includePageNumbers: true,
+    });
+
+    const header = readFirstZipLocalHeader(result.bytes);
+    expect(header.fileName).toBe('mimetype');
+    expect(header.compressionMethod).toBe(0);
+
+    const zip = await JSZip.loadAsync(result.bytes);
+    const sectionXml = (await zip.file('Contents/section0.xml')?.async('string'))!;
+    const sectionDoc = assertWellFormedXml(sectionXml);
+
+    expect(sectionXml).toContain('신·구조문대비표');
+    expect(sectionXml).toContain('현 행');
+    expect(sectionXml).toContain('개 정 (안)');
+    expect(sectionXml).toContain('<hp:t>부장</hp:t>');
+    expect(sectionXml).toContain('numType="PAGE"');
+    expect(assertAllTableRowWidthsMatchA4(sectionDoc)).toBeGreaterThanOrEqual(3);
   });
 
   it('builds a session FAQ HWPX with TOC and pageBreak="1" between Q&A entries', async () => {
@@ -141,14 +190,16 @@ describe('hwpxExportBuilder', () => {
       id: 'msg-2',
       question: '경조사 휴가 일수는?',
     };
-    const result = await buildSessionFaqHwpx([sampleMessage, secondMessage], '한빛중학교');
+    const result = await buildSessionFaqHwpx([sampleMessage, secondMessage], '경북 한빛중학교', {
+      approvalMode: 'none',
+      includePageNumbers: false,
+    });
     const zip = await JSZip.loadAsync(result.bytes);
     const sectionXml = (await zip.file('Contents/section0.xml')?.async('string'))!;
     assertWellFormedXml(sectionXml);
 
     expect(sectionXml).toContain('업무 규정 · 교육청 공지 인수인계 FAQ집');
     expect(sectionXml).toContain('pageBreak="1"');
-    expect(sectionXml).toContain('[질의 1]');
-    expect(sectionXml).toContain('[질의 2]');
+    expect(sectionXml).not.toContain('numType="PAGE"');
   });
 });

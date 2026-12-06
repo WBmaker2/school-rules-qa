@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import type { ChatMessage } from '../../types/rulesQa';
+import type { ChatMessage, HwpxExportOptions, RevisionDraft } from '../../types/rulesQa';
 import {
   HWPX_MIMETYPE,
   buildContainerXml,
@@ -10,17 +10,26 @@ import {
 import { buildContentHpf } from './templates/contentHpf';
 import { buildHeaderXml } from './templates/headerXml';
 import {
+  DEFAULT_HWPX_OPTIONS,
   buildSessionFaqSectionXml,
   buildSingleQaSectionXml,
   getModeKoreanLabel,
   getVerdictKoreanLabel,
 } from './templates/qaSectionXml';
+import { buildRevisionTableSectionXml } from './templates/revisionTableSectionXml';
 import { sanitizeFilename } from './xmlEscape';
 
 export interface HwpxExportResult {
   blob: Blob;
   bytes: Uint8Array;
   fileName: string;
+}
+
+function resolveOptions(partial?: Partial<HwpxExportOptions>): HwpxExportOptions {
+  return {
+    ...DEFAULT_HWPX_OPTIONS,
+    ...partial,
+  };
 }
 
 async function packageHwpxArchive(params: {
@@ -48,7 +57,6 @@ async function packageHwpxArchive(params: {
     compression: 'DEFLATE',
   });
 
-  // Create a clean ArrayBuffer copy for Blob compatibility
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const blob = new Blob([copy.buffer], { type: HWPX_MIMETYPE });
@@ -62,12 +70,14 @@ async function packageHwpxArchive(params: {
 
 export async function buildSingleQaHwpx(
   message: ChatMessage,
-  schoolName: string
+  schoolName: string,
+  options?: Partial<HwpxExportOptions>
 ): Promise<HwpxExportResult> {
+  const opts = resolveOptions(options);
   const shortTopic = sanitizeFilename(message.question.slice(0, 28));
   const fileName = `업무규정_교차검증_근거서_${shortTopic}.hwpx`;
   const title = `${schoolName} 업무 규정 근거 확인서 - ${message.question.slice(0, 40)}`;
-  const section0Xml = buildSingleQaSectionXml(message, schoolName);
+  const section0Xml = buildSingleQaSectionXml(message, schoolName, opts);
   const previewText = [
     `[${schoolName}] 업무 규정 근거 확인서`,
     `질의: ${message.question}`,
@@ -80,8 +90,10 @@ export async function buildSingleQaHwpx(
 
 export async function buildSessionFaqHwpx(
   messages: ChatMessage[],
-  schoolName: string
+  schoolName: string,
+  options?: Partial<HwpxExportOptions>
 ): Promise<HwpxExportResult> {
+  const opts = resolveOptions(options);
   const qaMessages = messages.filter((m) => m.role === 'assistant' && m.answer);
   if (qaMessages.length === 0) {
     throw new Error('내보낼 Q&A 답변 내역이 없습니다.');
@@ -90,11 +102,32 @@ export async function buildSessionFaqHwpx(
   const today = new Date().toISOString().slice(0, 10);
   const fileName = `${sanitizeFilename(schoolName)}_업무인수인계_FAQ집_${today}.hwpx`;
   const title = `${schoolName} 업무 규정 인수인계 FAQ집 (${qaMessages.length}건)`;
-  const section0Xml = buildSessionFaqSectionXml(qaMessages, schoolName);
+  const section0Xml = buildSessionFaqSectionXml(qaMessages, schoolName, opts);
   const previewText = [
     `[${schoolName}] 업무 규정 · 교육청 공지 인수인계 FAQ집`,
     `총 ${qaMessages.length}건 수록`,
     ...qaMessages.map((m, idx) => `${idx + 1}. ${m.question}`),
+  ].join('\n');
+
+  return packageHwpxArchive({ title, section0Xml, previewText, fileName });
+}
+
+export async function buildRevisionComparisonHwpx(
+  draft: RevisionDraft,
+  schoolName: string,
+  options?: Partial<HwpxExportOptions>
+): Promise<HwpxExportResult> {
+  const opts = resolveOptions(options);
+  const today = new Date().toISOString().slice(0, 10);
+  const shortName = sanitizeFilename(draft.regulationName.slice(0, 28));
+  const fileName = `신구조문대비표_${shortName}_${today}.hwpx`;
+  const title = `${draft.regulationName} 일부개정(안) 신·구조문대비표`;
+  const section0Xml = buildRevisionTableSectionXml(draft, schoolName, opts);
+  const previewText = [
+    `[${schoolName}] ${draft.regulationName} 신·구조문대비표`,
+    `심의 기구: ${draft.committeeName}`,
+    `개정 취지: ${draft.summaryReason}`,
+    `조문 건수: ${draft.rows.length}건`,
   ].join('\n');
 
   return packageHwpxArchive({ title, section0Xml, previewText, fileName });

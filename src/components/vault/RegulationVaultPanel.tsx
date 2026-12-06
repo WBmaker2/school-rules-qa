@@ -1,11 +1,13 @@
 import { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Cloud,
   Database,
   FileCode2,
   FileText,
   FolderPlus,
   Loader2,
+  RefreshCw,
   Sparkles,
   Trash2,
   Upload,
@@ -14,16 +16,23 @@ import {
   REGULATION_CATEGORIES,
   type RegulationCategory,
   type RegulationDocument,
+  type RemoteFileSearchStoreInfo,
 } from '../../types/rulesQa';
 import { formatBytes, type QuotaStatus } from '../../services/quotaEstimator';
 
 interface RegulationVaultPanelProps {
   documents: RegulationDocument[];
+  remoteStores: RemoteFileSearchStoreInfo[];
+  activeStoreName: string | null;
+  hasApiKey: boolean;
+  isSyncingCloud: boolean;
+  cloudSyncMessage: string | null;
   quotaStatus: QuotaStatus;
   uploadProgressText: string | null;
   uploadError: string | null;
   quotaWarning: string | null;
   onClearFeedback: () => void;
+  onSyncCloudStore: (storeNameOverride?: string) => Promise<void>;
   onUploadFiles: (
     files: FileList | File[],
     category: RegulationCategory,
@@ -36,11 +45,17 @@ interface RegulationVaultPanelProps {
 
 export function RegulationVaultPanel({
   documents,
+  remoteStores,
+  activeStoreName,
+  hasApiKey,
+  isSyncingCloud,
+  cloudSyncMessage,
   quotaStatus,
   uploadProgressText,
   uploadError,
   quotaWarning,
   onClearFeedback,
+  onSyncCloudStore,
   onUploadFiles,
   onToggleSelect,
   onDeleteDocument,
@@ -77,19 +92,51 @@ export function RegulationVaultPanel({
 
   return (
     <section className="flex flex-col border-b border-slate-200 bg-white">
-      {/* Header */}
-      <div className="flex items-center justify-between px-3.5 pt-3 pb-2">
-        <div className="flex items-center gap-2">
-          <Database className="h-4 w-4 text-blue-700" />
-          <h2 className="text-xs font-bold tracking-tight text-slate-900">
+      {/* Header + Cloud Sync */}
+      <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Database className="h-4 w-4 shrink-0 text-blue-700" />
+          <h2 className="truncate text-xs font-bold tracking-tight text-slate-900">
             우리 학교 규정집 서고
           </h2>
           <span className="rounded-full bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 tabular-nums">
             {selectedCount}/{documents.length}
           </span>
         </div>
-        <span className="text-[10px] font-medium text-slate-400">File Search 영구 RAG</span>
+        <button
+          type="button"
+          data-testid="cloud-sync-btn"
+          disabled={isSyncingCloud}
+          onClick={() => void onSyncCloudStore()}
+          title={
+            hasApiKey
+              ? '다른 기기에서 업로드한 Gemini File Search Store 목록 동기화'
+              : 'API 키 설정 후 클라우드 규정집 서고를 동기화할 수 있습니다'
+          }
+          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-semibold text-slate-700 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-800 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3 w-3 ${isSyncingCloud ? 'animate-spin text-blue-600' : ''}`} />
+          <span>클라우드 동기화</span>
+        </button>
       </div>
+
+      {/* Store Switcher (when multiple cloud stores exist) */}
+      {remoteStores.length > 1 && (
+        <div className="px-3.5 pb-2">
+          <select
+            aria-label="클라우드 규정집 Store 선택"
+            value={activeStoreName ?? ''}
+            onChange={(e) => void onSyncCloudStore(e.target.value)}
+            className="w-full rounded-lg border border-blue-200 bg-blue-50/50 px-2 py-1 text-[11px] font-semibold text-blue-900 outline-none"
+          >
+            {remoteStores.map((store) => (
+              <option key={store.name} value={store.name}>
+                ☁️ {store.displayName} ({store.activeDocumentsCount}건)
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Category + Year + Upload Dropzone */}
       <div className="space-y-2 px-3.5 pb-3">
@@ -156,15 +203,31 @@ export function RegulationVaultPanel({
             <span>규정집 추가 (PDF · HWPX)</span>
           </button>
           <p className="mt-0.5 text-[10px] text-slate-500">
-            드래그 앤 드롭 · HWPX 표 구조 자동 변환
+            드래그 앤 드롭 · 병합 셀 포함 HWPX 표 자동 변환
           </p>
         </div>
 
-        {/* Upload Progress / Alerts */}
+        {/* Upload / Sync Feedback */}
         {uploadProgressText && (
           <div className="flex items-center gap-2 rounded-lg bg-blue-50 px-2.5 py-1.5 text-[11px] font-medium text-blue-800">
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
             <span className="truncate">{uploadProgressText}</span>
+          </div>
+        )}
+
+        {cloudSyncMessage && !uploadError && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-800">
+            <span className="flex items-center gap-1.5 truncate">
+              <Cloud className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+              {cloudSyncMessage}
+            </span>
+            <button
+              type="button"
+              onClick={onClearFeedback}
+              className="shrink-0 font-bold text-emerald-600 hover:text-emerald-900"
+            >
+              ×
+            </button>
           </div>
         )}
 
@@ -212,7 +275,7 @@ export function RegulationVaultPanel({
       </div>
 
       {/* Document List */}
-      <div className="workspace-scroll max-h-56 overflow-y-auto px-3.5 pb-3">
+      <div className="workspace-scroll max-h-52 overflow-y-auto px-3.5 pb-3">
         {documents.length === 0 ? (
           <div className="rounded-xl border border-slate-100 bg-slate-50/70 p-3 text-center">
             <FolderPlus className="mx-auto mb-1.5 h-5 w-5 text-slate-400" />
@@ -270,6 +333,12 @@ export function RegulationVaultPanel({
                     <span className="rounded bg-slate-100 px-1.5 py-0.5 font-medium uppercase text-slate-500">
                       {doc.originalFormat}
                     </span>
+                    {doc.syncedFromCloud && (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-emerald-50 px-1 py-0.5 font-semibold text-emerald-700">
+                        <Cloud className="h-2.5 w-2.5" />
+                        동기화됨
+                      </span>
+                    )}
                     <span className="text-slate-400 tabular-nums">
                       {formatBytes(doc.sizeBytes)}
                     </span>

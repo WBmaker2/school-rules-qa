@@ -54,6 +54,7 @@ export interface QaExecutionResult {
   urlContextResults: UrlContextCheckResult[];
   usage: TokenUsageMetrics;
   rateLimitFallbackUsed: boolean;
+  thoughtSummary?: string;
 }
 
 export function determineQaMode(
@@ -149,6 +150,88 @@ ${urlCiteList}${failedNote}
 ${params.fallbackAttachmentsText || '(없음)'}`;
 }
 
+interface StreamedInteractionResult {
+  interaction: unknown;
+  outputText: string;
+  thoughtSummary: string;
+}
+
+/**
+ * Calls interactions.create with stream: true & thinking_summaries: 'auto'
+ * to provide real-time thought_summary updates in PipelineStepper.
+ * Automatically falls back to unary request if streaming fails for non-rate-limit reasons.
+ */
+async function runStreamedInteraction(params: {
+  ai: ReturnType<typeof createGeminiClient>;
+  request: Record<string, unknown>;
+  onThoughtDelta?: (accumulatedThought: string) => void;
+}): Promise<StreamedInteractionResult> {
+  const createInteraction = params.ai.interactions.create.bind(
+    params.ai.interactions
+  ) as unknown as (req: Record<string, unknown>) => Promise<unknown>;
+
+  try {
+    const stream = (await createInteraction({
+      ...params.request,
+      stream: true,
+    })) as AsyncIterable<unknown>;
+
+    let accumulatedText = '';
+    let accumulatedThought = '';
+    let completedInteraction: unknown = null;
+
+    for await (const rawEvent of stream) {
+      const event = rawEvent as {
+        event_type?: string;
+        delta?: {
+          type?: string;
+          text?: string;
+          content?: { text?: string; type?: string };
+        };
+        interaction?: unknown;
+      };
+
+      if (event.event_type === 'step.delta' && event.delta) {
+        if (event.delta.type === 'thought_summary') {
+          const chunkText = event.delta.content?.text ?? event.delta.text ?? '';
+          if (chunkText) {
+            accumulatedThought += chunkText;
+            params.onThoughtDelta?.(accumulatedThought.trim());
+          }
+        } else if (event.delta.type === 'text' && event.delta.text) {
+          accumulatedText += event.delta.text;
+        }
+      } else if (event.event_type === 'interaction.completed' && event.interaction) {
+        completedInteraction = event.interaction;
+      }
+    }
+
+    const finalText =
+      accumulatedText.trim() || extractInteractionOutputText(completedInteraction);
+
+    if (completedInteraction || finalText) {
+      return {
+        interaction: completedInteraction ?? { output_text: finalText },
+        outputText: finalText,
+        thoughtSummary: accumulatedThought.trim(),
+      };
+    }
+  } catch (error) {
+    if (isRateLimitError(error)) {
+      throw error;
+    }
+    // Fall back to unary call below
+  }
+
+  const unary = await createInteraction(params.request);
+
+  return {
+    interaction: unary,
+    outputText: extractInteractionOutputText(unary),
+    thoughtSummary: '',
+  };
+}
+
 export async function executeQaPipeline(params: QaExecutionParams): Promise<QaExecutionResult> {
   const ai = createGeminiClient(params.apiKey);
   const mode = determineQaMode(params.selectedDocuments, params.selectedNotices);
@@ -161,7 +244,6 @@ export async function executeQaPipeline(params: QaExecutionParams): Promise<QaEx
     .filter((url) => /^https?:\/\//i.test(url));
   const fallbackAttachmentsText = buildFallbackAttachmentsContext(activeNotices);
 
-  // Build optional metadata filter if user selected specific categories
   const selectedCategories = Array.from(new Set(activeDocs.map((d) => d.category)));
   const categoryHint =
     activeDocs.length > 0
@@ -169,7 +251,7 @@ export async function executeQaPipeline(params: QaExecutionParams): Promise<QaEx
       : '';
 
   // ---------------------------------------------------------------------------
-  // MODE 1: 학교 규정집 단독 질문 (Branch A 직행)
+  // MODE 1: 학교 규정집 단독 질문 (Branch A 직행 + 스트리밍 추론 요약)
   // ---------------------------------------------------------------------------
   if (mode === 'school_only') {
     if (!params.fileSearchStoreName) {
@@ -180,13 +262,16 @@ export async function executeQaPipeline(params: QaExecutionParams): Promise<QaEx
       stage: 'branch_school_only',
       mode,
       message: '우리 학교 규정집 서고에서 근거 조항을 검색하고 있습니다...',
+      streamingActive: true,
     });
 
-    const { result: interaction, retried } = await withRateLimitRetry(() =>
-      ai.interactions.create({
-        model: GEMINI_MODEL,
-        previous_interaction_id: params.previousInteractionId ?? undefined,
-        input: `당신은 "${params.schoolName}"의 업무 규정 안내 전문가입니다.
+    const { result: streamed, retried } = await withRateLimitRetry(() =>
+      runStreamedInteraction({
+        ai,
+        request: {
+          model: GEMINI_MODEL,
+          previous_interaction_id: params.previousInteractionId ?? undefined,
+          input: `당신은 "${params.schoolName}"의 업무 규정 안내 전문가입니다.
 ${categoryHint}
 
 [질문]
@@ -197,48 +282,62 @@ ${params.question}
 2. 규정집에 없는 내용은 절대 추측하지 말고 verdict를 "INSUFFICIENT_DATA", confidenceLevel을 "UNVERIFIED"로 표시하세요.
 3. 규정집에서 명확한 근거를 찾았다면 verdict는 "MATCH", confidenceLevel은 "HIGH_GROUNDED"로 설정하세요.
 4. summaryAnswer에 인라인 각주 [규정1], [규정2]를 포함해 3~5줄로 명쾌하게 정리하고, actionChecklist에 실무 처리 절차를 담아 주세요.`,
-        tools: [
-          {
-            type: 'file_search',
-            file_search_store_names: [params.fileSearchStoreName!],
-            metadata_filter:
-              selectedCategories.length === 1
-                ? `category = "${selectedCategories[0]}"`
-                : undefined,
+          tools: [
+            {
+              type: 'file_search',
+              file_search_store_names: [params.fileSearchStoreName!],
+              metadata_filter:
+                selectedCategories.length === 1
+                  ? `category = "${selectedCategories[0]}"`
+                  : undefined,
+            },
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: crossCheckAnswerJsonSchema as unknown as Record<string, unknown>,
           },
-        ],
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: crossCheckAnswerJsonSchema as unknown as Record<string, unknown>,
+          generation_config: {
+            thinking_level: finalThinkingLevel,
+            thinking_summaries: 'auto',
+          },
         },
-        generation_config: {
-          thinking_level: finalThinkingLevel,
+        onThoughtDelta: (thought) => {
+          params.onProgress?.({
+            stage: 'branch_school_only',
+            mode,
+            message: '규정집 조항 검토 및 답변을 구성하고 있습니다...',
+            thoughtSummary: thought,
+            streamingActive: true,
+          });
         },
       })
     );
 
-    const parsedCitations = parseInteractionCitations(interaction);
-    const answer = parseCrossCheckAnswer(extractInteractionOutputText(interaction));
-    const usage = extractUsageMetrics(interaction);
+    const parsedCitations = parseInteractionCitations(streamed.interaction);
+    const answer = parseCrossCheckAnswer(streamed.outputText);
+    const usage = extractUsageMetrics(streamed.interaction);
+    const interactionId = (streamed.interaction as { id?: string } | null)?.id;
 
     params.onProgress?.({
       stage: 'done',
       mode,
       message: '규정집 근거 분석이 완료되었습니다.',
       rateLimitFallbackUsed: retried,
+      thoughtSummary: streamed.thoughtSummary || undefined,
     });
 
     return {
       mode,
       thinkingLevel: finalThinkingLevel,
-      interactionId: interaction.id,
+      interactionId,
       answer,
       fileCitations: parsedCitations.fileCitations,
       urlCitations: [],
       urlContextResults: [],
       usage,
       rateLimitFallbackUsed: retried,
+      thoughtSummary: streamed.thoughtSummary || undefined,
     };
   }
 
@@ -250,6 +349,7 @@ ${params.question}
       stage: 'branch_notice_only',
       mode,
       message: '교육청 공지 URL 및 첨부 자료에서 최신 지침을 분석하고 있습니다...',
+      streamingActive: true,
     });
 
     const tools =
@@ -259,11 +359,13 @@ ${params.question}
           : [{ type: 'url_context' as const }]
         : undefined;
 
-    const { result: interaction, retried } = await withRateLimitRetry(() =>
-      ai.interactions.create({
-        model: GEMINI_MODEL,
-        previous_interaction_id: params.previousInteractionId ?? undefined,
-        input: `당신은 학교 교사를 돕는 교육청 공지 분석 전문가입니다.
+    const { result: streamed, retried } = await withRateLimitRetry(() =>
+      runStreamedInteraction({
+        ai,
+        request: {
+          model: GEMINI_MODEL,
+          previous_interaction_id: params.previousInteractionId ?? undefined,
+          input: `당신은 학교 교사를 돕는 교육청 공지 분석 전문가입니다.
 아래 교육청 공지 URL 및 첨부 본문을 바탕으로 질문에 답변하고 JSON 스키마로 정리해 주세요.
 확인할 수 없는 내용은 추측하지 말고 verdict를 "INSUFFICIENT_DATA"로 표시하세요.
 summaryAnswer에는 인라인 각주 [공지1], [공지2]를 포함해 주세요.
@@ -276,44 +378,58 @@ ${activeNoticeUrls.length > 0 ? activeNoticeUrls.map((u, i) => `${i + 1}. ${u}`)
 
 [사용자 첨부/붙여넣기 공지 본문]
 ${fallbackAttachmentsText || '(없음)'}`,
-        tools,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: crossCheckAnswerJsonSchema as unknown as Record<string, unknown>,
+          tools,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: crossCheckAnswerJsonSchema as unknown as Record<string, unknown>,
+          },
+          generation_config: {
+            thinking_level: finalThinkingLevel,
+            thinking_summaries: 'auto',
+          },
         },
-        generation_config: {
-          thinking_level: finalThinkingLevel,
+        onThoughtDelta: (thought) => {
+          params.onProgress?.({
+            stage: 'branch_notice_only',
+            mode,
+            message: '교육청 공지 핵심 지침 및 예외 조건을 정리 중입니다...',
+            thoughtSummary: thought,
+            streamingActive: true,
+          });
         },
       })
     );
 
-    const parsedCitations = parseInteractionCitations(interaction);
-    const answer = parseCrossCheckAnswer(extractInteractionOutputText(interaction));
-    const usage = extractUsageMetrics(interaction);
+    const parsedCitations = parseInteractionCitations(streamed.interaction);
+    const answer = parseCrossCheckAnswer(streamed.outputText);
+    const usage = extractUsageMetrics(streamed.interaction);
+    const interactionId = (streamed.interaction as { id?: string } | null)?.id;
 
     params.onProgress?.({
       stage: 'done',
       mode,
       message: '교육청 공지 분석이 완료되었습니다.',
       rateLimitFallbackUsed: retried,
+      thoughtSummary: streamed.thoughtSummary || undefined,
     });
 
     return {
       mode,
       thinkingLevel: finalThinkingLevel,
-      interactionId: interaction.id,
+      interactionId,
       answer,
       fileCitations: [],
       urlCitations: parsedCitations.urlCitations,
       urlContextResults: parsedCitations.urlContextResults,
       usage,
       rateLimitFallbackUsed: retried,
+      thoughtSummary: streamed.thoughtSummary || undefined,
     };
   }
 
   // ---------------------------------------------------------------------------
-  // MODE 3: 규정집 + 교육청 공지 교차 검증 (2-Branch 병렬 수집 -> Merge)
+  // MODE 3: 규정집 + 교육청 공지 교차 검증 (2-Branch 병렬 수집 -> Merge 스트리밍)
   // ---------------------------------------------------------------------------
   if (!params.fileSearchStoreName) {
     throw new Error('학교 규정집 서고가 준비되지 않았습니다. 규정집을 업로드해 주세요.');
@@ -401,8 +517,9 @@ ${categoryHint}
   params.onProgress?.({
     stage: 'merging',
     mode,
-    message: `수집된 규정 조항과 교육청 공지를 교차 대조·충돌 판정 중입니다 (${finalThinkingLevel})...`,
+    message: `수집된 규정 조항과 교육청 공지를 실시간 교차 대조 중입니다 (${finalThinkingLevel})...`,
     rateLimitFallbackUsed,
+    streamingActive: true,
   });
 
   const mergePrompt = buildCrossCheckPrompt({
@@ -416,49 +533,65 @@ ${categoryHint}
     failedUrls: branchBResult.failedUrls,
   });
 
-  const { result: mergeInteraction, retried: mergeRetried } = await withRateLimitRetry(() =>
-    ai.interactions.create({
-      model: GEMINI_MODEL,
-      previous_interaction_id: params.previousInteractionId ?? undefined,
-      input: mergePrompt,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: crossCheckAnswerJsonSchema as unknown as Record<string, unknown>,
+  const { result: streamedMerge, retried: mergeRetried } = await withRateLimitRetry(() =>
+    runStreamedInteraction({
+      ai,
+      request: {
+        model: GEMINI_MODEL,
+        previous_interaction_id: params.previousInteractionId ?? undefined,
+        input: mergePrompt,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: crossCheckAnswerJsonSchema as unknown as Record<string, unknown>,
+        },
+        generation_config: {
+          thinking_level: finalThinkingLevel,
+          thinking_summaries: 'auto',
+        },
       },
-      generation_config: {
-        thinking_level: finalThinkingLevel,
+      onThoughtDelta: (thought) => {
+        params.onProgress?.({
+          stage: 'merging',
+          mode,
+          message: `조항·공지 상충 여부 판정 및 체크리스트 생성 중 (${finalThinkingLevel})...`,
+          rateLimitFallbackUsed,
+          thoughtSummary: thought,
+          streamingActive: true,
+        });
       },
     })
   );
 
-  const answer = parseCrossCheckAnswer(extractInteractionOutputText(mergeInteraction));
-  const mergeUsage = extractUsageMetrics(mergeInteraction);
+  const answer = parseCrossCheckAnswer(streamedMerge.outputText);
+  const mergeUsage = extractUsageMetrics(streamedMerge.interaction);
   const totalUsage = sumUsageMetrics([branchAResult.usage, branchBResult.usage, mergeUsage]);
+  const interactionId = (streamedMerge.interaction as { id?: string } | null)?.id;
 
   params.onProgress?.({
     stage: 'done',
     mode,
     message: '규정·공지 교차 검증이 완료되었습니다.',
     rateLimitFallbackUsed: rateLimitFallbackUsed || mergeRetried,
+    thoughtSummary: streamedMerge.thoughtSummary || undefined,
   });
 
   return {
     mode,
     thinkingLevel: finalThinkingLevel,
-    interactionId: mergeInteraction.id,
+    interactionId,
     answer,
     fileCitations: branchAResult.citations,
     urlCitations: branchBResult.urlCitations,
     urlContextResults: branchBResult.urlContextResults,
     usage: totalUsage,
     rateLimitFallbackUsed: rateLimitFallbackUsed || mergeRetried,
+    thoughtSummary: streamedMerge.thoughtSummary || undefined,
   };
 }
 
 /**
- * Sample demo runner so teachers can explore the 3-Pane UX, citation jump,
- * conflict verdict badges, URL fallback banner, and HWPX export before adding an API key.
+ * Sample demo runner (Gyeongbuk Office of Education scenario) with simulated streaming thought summaries.
  */
 export async function runDemoQaPipeline(params: {
   question: string;
@@ -469,34 +602,44 @@ export async function runDemoQaPipeline(params: {
   onProgress?: (state: PipelineStepState) => void;
 }): Promise<QaExecutionResult> {
   const thinkingLevel: 'medium' | 'high' = params.deepVerifyMode ? 'high' : 'medium';
+  let finalThoughtSummary = '';
 
   if (params.mode === 'cross_check') {
     params.onProgress?.({
       stage: 'branch_parallel',
       mode: params.mode,
-      message: '[체험 모드] Branch A(규정집) · Branch B(교육청 공지) 병렬 분석 중...',
+      message: '[체험 모드] Branch A(학교 규정집) · Branch B(경북교육청 공지) 병렬 분석 중...',
+      streamingActive: true,
     });
-    await delayMs(350);
+    await delayMs(260);
+    finalThoughtSummary =
+      '우리 학교 규정집 제14조(일반 병결 80%)와 경상북도교육청 최신 학업성적관리 시행지침(법정감염병 등교중지 100%)의 예외 조건 차이를 대조하고 있습니다.';
     params.onProgress?.({
       stage: 'merging',
       mode: params.mode,
-      message: '[체험 모드] 학교 규정 조항과 교육청 공지 변경사항 교차 검증 중...',
+      message: '[체험 모드] 학교 규정 조항과 교육청 공지 변경사항 실시간 교차 검증 중...',
+      thoughtSummary: finalThoughtSummary,
+      streamingActive: true,
     });
-    await delayMs(350);
+    await delayMs(280);
   } else {
+    finalThoughtSummary = '선택된 규정집·공지 문서에서 관련 조항과 증빙 요건을 추출하고 있습니다.';
     params.onProgress?.({
       stage: params.mode === 'school_only' ? 'branch_school_only' : 'branch_notice_only',
       mode: params.mode,
       message: '[체험 모드] 선택된 자료에서 근거 조항을 확인 중입니다...',
+      thoughtSummary: finalThoughtSummary,
+      streamingActive: true,
     });
-    await delayMs(400);
+    await delayMs(300);
   }
 
   const q = params.question;
   const isBlockedUrlDemo = params.noticeUrls.some((u) => /login|blocked|intranet|neis/i.test(u));
 
   const sampleUrl =
-    params.noticeUrls[0] || 'https://www.sen.go.kr/notice/2026-academic-eval-guide';
+    params.noticeUrls[0] ||
+    'https://www.gbe.kr/main/na/ntt/selectNttList.do?mi=3626&bbsId=1887';
 
   const urlContextResults: UrlContextCheckResult[] =
     params.mode === 'school_only'
@@ -513,7 +656,7 @@ export async function runDemoQaPipeline(params: {
       confidenceLevel: 'HIGH_GROUNDED',
       summaryAnswer:
         params.mode === 'cross_check'
-          ? '우리 학교 학업성적관리규정은 지필평가 당일 병결 시 직전·직후 고사 성적의 80%를 인정점으로 부여하도록 규정하고 있습니다 [규정1]. 다만 2026학년도 교육청 최신 평가 유의사항 공지에서는 법정감염병(독감·코로나 등)으로 인한 등교중지(출석인정 결석)의 경우 100% 인정점을 적용하도록 명시하고 있으므로 [공지1], 단순 병결과 법정감염병 여부를 먼저 구분해 처리해야 합니다.'
+          ? '우리 학교 학업성적관리규정은 지필평가 당일 병결 시 직전·직후 고사 성적의 80%를 인정점으로 부여하도록 규정하고 있습니다 [규정1]. 다만 경상북도교육청 최신 학업성적관리 시행지침 공지에서는 법정감염병(독감·코로나 등)으로 인한 등교중지(출석인정 결석)의 경우 100% 인정점을 적용하도록 명시하고 있으므로 [공지1], 단순 병결과 법정감염병 여부를 먼저 구분해 처리해야 합니다.'
           : '우리 학교 학업성적관리규정 제14조 제2항에 따라 지필평가 당일 질병으로 결시한 학생은 의사의 진단서 또는 진료확인서를 결시일로부터 5일 이내 제출할 경우 해당 과목 기준 성적의 80%를 인정점으로 산출합니다 [규정1].',
       schoolRuleRefs: [
         {
@@ -530,7 +673,7 @@ export async function runDemoQaPipeline(params: {
           ? []
           : [
               {
-                noticeTitle: '2026학년도 중등학교 학업성적관리 시행지침 개정 안내',
+                noticeTitle: '경상북도교육청 2026학년도 학업성적관리 시행지침 개정 안내',
                 url: sampleUrl,
                 effectiveDate: '2026-03-01',
                 exactQuote:
@@ -540,7 +683,7 @@ export async function runDemoQaPipeline(params: {
             ],
       conflictDetail:
         params.mode === 'cross_check'
-          ? '학교 규정 제14조는 "질병 결시"를 일괄 80%로만 기술하고 있어, 2026년 교육청 공지의 법정감염병(100% 인정점) 예외 기준이 누락되어 있습니다. 학업성적관리위원회 심의를 통한 규정 보완 및 현 사안 교육청 지침 우선 적용이 필요합니다.'
+          ? '학교 규정 제14조는 "질병 결시"를 일괄 80%로만 기술하고 있어, 2026년 경상북도교육청 공지의 법정감염병(100% 인정점) 예외 기준이 누락되어 있습니다. 학업성적관리위원회 심의를 통한 규정 보완(신·구조문대비표 작성) 및 현 사안 교육청 지침 우선 적용이 필요합니다.'
           : null,
       actionChecklist: [
         {
@@ -573,7 +716,7 @@ export async function runDemoQaPipeline(params: {
       confidenceLevel: 'HIGH_GROUNDED',
       summaryAnswer:
         params.mode === 'cross_check'
-          ? '학교 교직원 복무 매뉴얼(구버전)에는 조부모·외조부모 사망 경조사 휴가가 2일로 기재되어 있으나 [규정1], 교육청 최신 국가공무원 복무규정 개정 공지에서는 조부모·외조부모 사망 휴가가 3일로 확대 시행되었습니다 [공지1]. 상위 법령 및 교육청 최신 공지에 따라 3일로 상신하고 학교 복무 매뉴얼 개정을 건의하세요.'
+          ? '학교 교직원 복무 매뉴얼(구버전)에는 조부모·외조부모 사망 경조사 휴가가 2일로 기재되어 있으나 [규정1], 경상북도교육청 최신 국가공무원 복무규정 개정 공지에서는 조부모·외조부모 사망 휴가가 3일로 확대 시행되었습니다 [공지1]. 상위 법령 및 교육청 최신 공지에 따라 3일로 상신하고 학교 복무 매뉴얼 개정을 건의하세요.'
           : '교직원 복무 매뉴얼 제8조에 따라 경조사 휴가는 사유 발생일을 포함해 연속 사용하며, 나이스 복무 상신 시 가족관계증명서 또는 사망진단서 등 증빙서류를 첨부해야 합니다 [규정1].',
       schoolRuleRefs: [
         {
@@ -590,7 +733,7 @@ export async function runDemoQaPipeline(params: {
           ? []
           : [
               {
-                noticeTitle: '교원 복무규정 개정(경조사 휴가 일수 확대) 안내',
+                noticeTitle: '경상북도교육청 교원 복무규정 개정(경조사 휴가 일수 확대) 안내',
                 url: sampleUrl,
                 effectiveDate: '2026-01-01',
                 exactQuote:
@@ -600,7 +743,7 @@ export async function runDemoQaPipeline(params: {
             ],
       conflictDetail:
         params.mode === 'cross_check'
-          ? '학교 복무 매뉴얼(2일)과 교육청 최신 복무지침(3일) 간 휴가 일수가 직접 상충합니다. 상위 법령(국가공무원 복무규정)이 우선하므로 3일 적용이 정당하며, 학교 매뉴얼 개정이 필요합니다.'
+          ? '학교 복무 매뉴얼(2일)과 경상북도교육청 최신 복무지침(3일) 간 휴가 일수가 직접 상충합니다. 상위 법령(국가공무원 복무규정)이 우선하므로 3일 적용이 정당하며, 신·구조문대비표를 작성해 학교 매뉴얼을 개정해야 합니다.'
           : null,
       actionChecklist: [
         {
@@ -623,9 +766,9 @@ export async function runDemoQaPipeline(params: {
     };
   } else {
     answer = {
-      verdict: params.mode === 'cross_check' ? 'MATCH' : 'MATCH',
+      verdict: 'MATCH',
       confidenceLevel: params.hasFallbackAttachment ? 'HIGH_GROUNDED' : 'PARTIAL',
-      summaryAnswer: `질의하신 "${q}"에 대해 등록된 규정집과 공지 자료를 대조한 결과, 기본 행정 절차와 결재 요건이 상호 일치합니다 [규정1]${params.mode !== 'school_only' ? ' [공지1]' : ''}. 구체적인 학교별 맞춤 검증을 위해서는 상단 [API 키 설정]에서 무료 Google AI Studio 키를 입력하고 실제 학교 규정집을 업로드해 보세요.`,
+      summaryAnswer: `질의하신 "${q}"에 대해 등록된 규정집과 경상북도교육청 공지 자료를 대조한 결과, 기본 행정 절차와 결재 요건이 상호 일치합니다 [규정1]${params.mode !== 'school_only' ? ' [공지1]' : ''}. 구체적인 학교별 맞춤 검증을 위해서는 상단 [API 키 설정]에서 무료 Google AI Studio 키를 입력하고 실제 학교 규정집을 업로드해 보세요.`,
       schoolRuleRefs: [
         {
           docName: '2026_학교_업무_표준규정집.pdf',
@@ -641,7 +784,7 @@ export async function runDemoQaPipeline(params: {
           ? []
           : [
               {
-                noticeTitle: '교육청 학교 행정업무 처리 표준 지침',
+                noticeTitle: '경상북도교육청 학교 행정업무 처리 표준 지침',
                 url: sampleUrl,
                 effectiveDate: '2026-03-01',
                 exactQuote:
@@ -665,7 +808,7 @@ export async function runDemoQaPipeline(params: {
         },
       ],
       followUpQuestions: [
-        '관련 결재선(담당→부장→교감→교장) 전결 규정은 어떻게 되나요?',
+        '관련 결재선(담당→교감→교장) 전결 규정은 어떻게 되나요?',
         '학교운영위원회 심의가 필요한 금액/변경 기준은 무엇인가요?',
       ],
     };
@@ -675,6 +818,7 @@ export async function runDemoQaPipeline(params: {
     stage: 'done',
     mode: params.mode,
     message: '[체험 모드] 분석이 완료되었습니다.',
+    thoughtSummary: finalThoughtSummary,
   });
 
   return {
@@ -708,5 +852,6 @@ export async function runDemoQaPipeline(params: {
       totalTokens: 2670,
     },
     rateLimitFallbackUsed: false,
+    thoughtSummary: finalThoughtSummary,
   };
 }

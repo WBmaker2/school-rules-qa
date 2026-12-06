@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   ActiveCitationSelection,
   AppSettings,
   ChatMessage,
   NoticeSource,
   PipelineStepState,
+  QaSession,
   RegulationDocument,
-  SessionTokenStats,
+  SessionCategory,
   UrlContextCheckResult,
 } from '../types/rulesQa';
 import { formatGeminiError } from '../services/gemini/geminiClient';
@@ -16,11 +17,13 @@ import {
   runDemoQaPipeline,
 } from '../services/gemini/qaOrchestrator';
 import {
+  createNewSession,
   DEFAULT_STATS,
-  loadMessages,
-  loadSessionStats,
-  saveMessages,
-  saveSessionStats,
+  loadActiveSessionId,
+  loadSessions,
+  saveActiveSessionId,
+  saveSessions,
+  searchSessionsByKeyword,
 } from '../services/storageManager';
 
 export interface UseQaChatParams {
@@ -36,9 +39,13 @@ export function useQaChat({
   notices,
   onApplyUrlResults,
 }: UseQaChatParams) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [messagesLoaded, setMessagesLoaded] = useState(false);
-  const [stats, setStats] = useState<SessionTokenStats>(() => loadSessionStats());
+  const [sessions, setSessions] = useState<QaSession[]>(() => [
+    createNewSession('기본 업무 상담', '전체'),
+  ]);
+  const [activeSessionId, setActiveSessionId] = useState<string>('');
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
+  const [sessionSearchQuery, setSessionSearchQuery] = useState('');
+
   const [isRunning, setIsRunning] = useState(false);
   const [pipelineState, setPipelineState] = useState<PipelineStepState>({
     stage: 'idle',
@@ -48,16 +55,25 @@ export function useQaChat({
   const [activeMessageId, setActiveMessageId] = useState<string | null>(null);
   const [activeCitation, setActiveCitation] = useState<ActiveCitationSelection | null>(null);
 
+  // Load persisted sessions (with lossless migration from v1 messages)
   useEffect(() => {
     let active = true;
-    loadMessages().then((loaded) => {
+    loadSessions().then((loaded) => {
       if (!active) return;
-      setMessages(loaded);
-      const lastAssistant = [...loaded].reverse().find((m) => m.role === 'assistant');
-      if (lastAssistant) {
-        setActiveMessageId(lastAssistant.id);
-      }
-      setMessagesLoaded(true);
+      const validSessions =
+        loaded.length > 0 ? loaded : [createNewSession('기본 업무 상담', '전체')];
+      setSessions(validSessions);
+
+      const savedId = loadActiveSessionId();
+      const targetSession =
+        validSessions.find((s) => s.id === savedId) ?? validSessions[0];
+      setActiveSessionId(targetSession.id);
+
+      const lastAssistant = [...targetSession.messages]
+        .reverse()
+        .find((m) => m.role === 'assistant');
+      setActiveMessageId(lastAssistant?.id ?? null);
+      setSessionsLoaded(true);
     });
     return () => {
       active = false;
@@ -65,21 +81,133 @@ export function useQaChat({
   }, []);
 
   useEffect(() => {
-    if (!messagesLoaded) return;
-    void saveMessages(messages);
-  }, [messages, messagesLoaded]);
+    if (!sessionsLoaded) return;
+    void saveSessions(sessions);
+  }, [sessions, sessionsLoaded]);
 
   useEffect(() => {
-    saveSessionStats(stats);
-  }, [stats]);
+    if (!sessionsLoaded || !activeSessionId) return;
+    saveActiveSessionId(activeSessionId);
+  }, [activeSessionId, sessionsLoaded]);
 
+  const activeSession = useMemo(() => {
+    return sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
+  }, [sessions, activeSessionId]);
+
+  const filteredSessions = useMemo(
+    () => searchSessionsByKeyword(sessions, sessionSearchQuery),
+    [sessions, sessionSearchQuery]
+  );
+
+  const messages = activeSession?.messages ?? [];
+  const stats = activeSession?.stats ?? DEFAULT_STATS;
   const currentMode = determineQaMode(documents, notices);
+
+  const selectSession = useCallback(
+    (sessionId: string) => {
+      const target = sessions.find((s) => s.id === sessionId);
+      if (!target) return;
+      setActiveSessionId(target.id);
+      setActiveCitation(null);
+      const lastAssistant = [...target.messages]
+        .reverse()
+        .find((m) => m.role === 'assistant');
+      setActiveMessageId(lastAssistant?.id ?? null);
+    },
+    [sessions]
+  );
+
+  const createSession = useCallback(
+    (title?: string, category: SessionCategory = '전체') => {
+      const label =
+        title?.trim() ||
+        (category !== '전체' ? `${category} 업무 상담` : `업무 상담 ${sessions.length + 1}`);
+      const next = createNewSession(label, category);
+      setSessions((prev) => [next, ...prev]);
+      setActiveSessionId(next.id);
+      setActiveMessageId(null);
+      setActiveCitation(null);
+      setPipelineState({ stage: 'idle', mode: currentMode, message: '' });
+      return next;
+    },
+    [sessions.length, currentMode]
+  );
+
+  const renameSession = useCallback((sessionId: string, newTitle: string) => {
+    const trimmed = newTitle.trim();
+    if (!trimmed) return;
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId
+          ? { ...s, title: trimmed, updatedAt: new Date().toISOString() }
+          : s
+      )
+    );
+  }, []);
+
+  const updateSessionCategory = useCallback(
+    (sessionId: string, category: SessionCategory) => {
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === sessionId
+            ? { ...s, category, updatedAt: new Date().toISOString() }
+            : s
+        )
+      );
+    },
+    []
+  );
+
+  const deleteSession = useCallback(
+    (sessionId: string) => {
+      setSessions((prev) => {
+        const remaining = prev.filter((s) => s.id !== sessionId);
+        if (remaining.length === 0) {
+          const fresh = createNewSession('기본 업무 상담', '전체');
+          setActiveSessionId(fresh.id);
+          setActiveMessageId(null);
+          return [fresh];
+        }
+        if (sessionId === activeSessionId) {
+          const next = remaining[0];
+          setActiveSessionId(next.id);
+          const lastAssistant = [...next.messages]
+            .reverse()
+            .find((m) => m.role === 'assistant');
+          setActiveMessageId(lastAssistant?.id ?? null);
+        }
+        return remaining;
+      });
+      setActiveCitation(null);
+    },
+    [activeSessionId]
+  );
+
+  const clearCurrentSession = useCallback(() => {
+    if (!activeSession) return;
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? {
+              ...s,
+              messages: [],
+              stats: { ...DEFAULT_STATS },
+              updatedAt: new Date().toISOString(),
+            }
+          : s
+      )
+    );
+    setActiveMessageId(null);
+    setActiveCitation(null);
+    setPipelineState({ stage: 'idle', mode: currentMode, message: '' });
+  }, [activeSession, currentMode]);
 
   const askQuestion = useCallback(
     async (questionText: string, forceDemo = false) => {
       const trimmed = questionText.trim();
-      if (!trimmed || isRunning) return;
+      if (!trimmed || isRunning || !activeSession) return;
 
+      const targetSessionId = activeSession.id;
       const mode = determineQaMode(documents, notices);
       const userMessageId = `msg-user-${Date.now()}`;
       const nowIso = new Date().toISOString();
@@ -93,7 +221,26 @@ export function useQaChat({
         thinkingLevel: settings.deepVerifyMode ? 'high' : 'medium',
       };
 
-      setMessages((prev) => [...prev, userMessage]);
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== targetSessionId) return s;
+          const isDefaultTitle =
+            s.messages.length === 0 &&
+            (s.title === '기본 업무 상담' || /^업무 상담 \d+$/.test(s.title));
+          const autoTitle = isDefaultTitle
+            ? trimmed.length > 20
+              ? `${trimmed.slice(0, 20)}…`
+              : trimmed
+            : s.title;
+          return {
+            ...s,
+            title: autoTitle,
+            updatedAt: nowIso,
+            messages: [...s.messages, userMessage],
+          };
+        })
+      );
+
       setIsRunning(true);
       setActiveCitation(null);
 
@@ -117,7 +264,7 @@ export function useQaChat({
               selectedDocuments: documents,
               selectedNotices: notices,
               question: trimmed,
-              previousInteractionId: stats.lastInteractionId,
+              previousInteractionId: activeSession.stats.lastInteractionId,
               deepVerifyMode: settings.deepVerifyMode,
               enableWebSearchFallback: settings.enableWebSearchFallback,
               onProgress: setPipelineState,
@@ -144,22 +291,32 @@ export function useQaChat({
           rateLimitFallbackUsed: result.rateLimitFallbackUsed,
           isDemoResponse: useDemo,
           checkedSteps: {},
+          thoughtSummary: result.thoughtSummary,
         };
 
-        setMessages((prev) => [...prev, assistantMessage]);
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.id !== targetSessionId) return s;
+            return {
+              ...s,
+              updatedAt: new Date().toISOString(),
+              messages: [...s.messages, assistantMessage],
+              stats: {
+                totalInputTokens: s.stats.totalInputTokens + result.usage.inputTokens,
+                totalOutputTokens: s.stats.totalOutputTokens + result.usage.outputTokens,
+                totalCachedTokens: s.stats.totalCachedTokens + result.usage.cachedTokens,
+                totalThoughtTokens: s.stats.totalThoughtTokens + result.usage.thoughtTokens,
+                turns: s.stats.turns + 1,
+                implicitCacheActive:
+                  Boolean(result.interactionId) || s.stats.implicitCacheActive,
+                lastInteractionId: useDemo
+                  ? s.stats.lastInteractionId
+                  : (result.interactionId ?? s.stats.lastInteractionId),
+              },
+            };
+          })
+        );
         setActiveMessageId(assistantId);
-
-        setStats((prev) => ({
-          totalInputTokens: prev.totalInputTokens + result.usage.inputTokens,
-          totalOutputTokens: prev.totalOutputTokens + result.usage.outputTokens,
-          totalCachedTokens: prev.totalCachedTokens + result.usage.cachedTokens,
-          totalThoughtTokens: prev.totalThoughtTokens + result.usage.thoughtTokens,
-          turns: prev.turns + 1,
-          implicitCacheActive: Boolean(result.interactionId) || prev.implicitCacheActive,
-          lastInteractionId: useDemo
-            ? prev.lastInteractionId
-            : (result.interactionId ?? prev.lastInteractionId),
-        }));
       } catch (error) {
         const errMessage = formatGeminiError(error);
         const errorMsgId = `msg-err-${Date.now()}`;
@@ -168,24 +325,35 @@ export function useQaChat({
           mode,
           message: errMessage,
         });
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: errorMsgId,
-            role: 'assistant',
-            createdAt: new Date().toISOString(),
-            question: trimmed,
-            mode,
-            thinkingLevel: settings.deepVerifyMode ? 'high' : 'medium',
-            errorMessage: errMessage,
-          },
-        ]);
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id !== targetSessionId
+              ? s
+              : {
+                  ...s,
+                  updatedAt: new Date().toISOString(),
+                  messages: [
+                    ...s.messages,
+                    {
+                      id: errorMsgId,
+                      role: 'assistant',
+                      createdAt: new Date().toISOString(),
+                      question: trimmed,
+                      mode,
+                      thinkingLevel: settings.deepVerifyMode ? 'high' : 'medium',
+                      errorMessage: errMessage,
+                    },
+                  ],
+                }
+          )
+        );
         setActiveMessageId(errorMsgId);
       } finally {
         setIsRunning(false);
       }
     },
     [
+      activeSession,
       documents,
       notices,
       isRunning,
@@ -194,39 +362,41 @@ export function useQaChat({
       settings.fileSearchStoreName,
       settings.deepVerifyMode,
       settings.enableWebSearchFallback,
-      stats.lastInteractionId,
       onApplyUrlResults,
     ]
   );
 
-  const toggleChecklistStep = useCallback((messageId: string, stepOrder: number) => {
-    setMessages((prev) =>
-      prev.map((m) => {
-        if (m.id !== messageId) return m;
-        const current = m.checkedSteps ?? {};
-        return {
-          ...m,
-          checkedSteps: {
-            ...current,
-            [stepOrder]: !current[stepOrder],
-          },
-        };
-      })
-    );
-  }, []);
+  const toggleChecklistStep = useCallback(
+    (messageId: string, stepOrder: number) => {
+      if (!activeSession) return;
+      const targetSessionId = activeSession.id;
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== targetSessionId) return s;
+          return {
+            ...s,
+            messages: s.messages.map((m) => {
+              if (m.id !== messageId) return m;
+              const current = m.checkedSteps ?? {};
+              return {
+                ...m,
+                checkedSteps: {
+                  ...current,
+                  [stepOrder]: !current[stepOrder],
+                },
+              };
+            }),
+          };
+        })
+      );
+    },
+    [activeSession]
+  );
 
   const selectCitation = useCallback((selection: ActiveCitationSelection) => {
     setActiveMessageId(selection.messageId);
     setActiveCitation(selection);
   }, []);
-
-  const clearSession = useCallback(() => {
-    setMessages([]);
-    setStats(DEFAULT_STATS);
-    setActiveMessageId(null);
-    setActiveCitation(null);
-    setPipelineState({ stage: 'idle', mode: currentMode, message: '' });
-  }, [currentMode]);
 
   const activeMessage =
     messages.find((m) => m.id === activeMessageId && m.role === 'assistant') ??
@@ -234,6 +404,18 @@ export function useQaChat({
     null;
 
   return {
+    sessions,
+    filteredSessions,
+    activeSession,
+    activeSessionId: activeSession?.id ?? '',
+    sessionSearchQuery,
+    setSessionSearchQuery,
+    createSession,
+    selectSession,
+    renameSession,
+    updateSessionCategory,
+    deleteSession,
+    clearSession: clearCurrentSession,
     messages,
     stats,
     currentMode,
@@ -245,6 +427,5 @@ export function useQaChat({
     selectCitation,
     askQuestion,
     toggleChecklistStep,
-    clearSession,
   };
 }

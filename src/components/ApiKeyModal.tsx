@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  CloudDownload,
   ExternalLink,
   Eye,
   EyeOff,
@@ -17,7 +18,7 @@ interface ApiKeyModalProps {
   open: boolean;
   settings: AppSettings;
   onClose: () => void;
-  onSave: (next: Partial<AppSettings>) => void;
+  onSave: (next: Partial<AppSettings>, shouldSyncCloud?: boolean) => void;
 }
 
 export function ApiKeyModal({ open, settings, onClose, onSave }: ApiKeyModalProps) {
@@ -27,6 +28,7 @@ export function ApiKeyModal({ open, settings, onClose, onSave }: ApiKeyModalProp
   const [enableWebSearchFallback, setEnableWebSearchFallback] = useState(
     settings.enableWebSearchFallback
   );
+  const [syncAfterSave, setSyncAfterSave] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -39,6 +41,7 @@ export function ApiKeyModal({ open, settings, onClose, onSave }: ApiKeyModalProp
       setSchoolName(settings.schoolName);
       setApiKey(settings.apiKey);
       setEnableWebSearchFallback(settings.enableWebSearchFallback);
+      setSyncAfterSave(!settings.fileSearchStoreName);
       setTestResult(null);
       if (!dialog.open) {
         dialog.showModal();
@@ -46,9 +49,14 @@ export function ApiKeyModal({ open, settings, onClose, onSave }: ApiKeyModalProp
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [open, settings.schoolName, settings.apiKey, settings.enableWebSearchFallback]);
+  }, [
+    open,
+    settings.schoolName,
+    settings.apiKey,
+    settings.enableWebSearchFallback,
+    settings.fileSearchStoreName,
+  ]);
 
-  // Light dismiss fallback for browsers lacking <dialog closedby="any">
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
@@ -94,11 +102,15 @@ export function ApiKeyModal({ open, settings, onClose, onSave }: ApiKeyModalProp
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onSave({
-      schoolName: schoolName.trim() || '우리 학교',
-      apiKey: apiKey.trim(),
-      enableWebSearchFallback,
-    });
+    const trimmedKey = apiKey.trim();
+    onSave(
+      {
+        schoolName: schoolName.trim() || '우리 학교',
+        apiKey: trimmedKey,
+        enableWebSearchFallback,
+      },
+      Boolean(trimmedKey && syncAfterSave)
+    );
     onClose();
   };
 
@@ -153,7 +165,7 @@ export function ApiKeyModal({ open, settings, onClose, onSave }: ApiKeyModalProp
             type="text"
             value={schoolName}
             onChange={(e) => setSchoolName(e.target.value)}
-            placeholder="예: 한빛중학교"
+            placeholder="예: 경북 한빛중학교"
             className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
           />
         </div>
@@ -195,9 +207,28 @@ export function ApiKeyModal({ open, settings, onClose, onSave }: ApiKeyModalProp
             </button>
           </div>
           <p className="mt-1.5 text-[11px] text-slate-500">
-            API 키를 비워두면 체험(샘플) 모드로 3-Pane UI, 충돌 판정, HWPX 근거서 내보내기를 먼저 테스트할 수 있습니다.
+            API 키를 비워두면 경상북도교육청 체험 모드로 모든 기능을 먼저 테스트할 수 있습니다.
           </p>
         </div>
+
+        {/* Multi-Device Cloud Store Sync Option */}
+        <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-blue-200/80 bg-blue-50/50 p-3">
+          <input
+            type="checkbox"
+            checked={syncAfterSave}
+            onChange={(e) => setSyncAfterSave(e.target.checked)}
+            className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-500"
+          />
+          <div className="text-xs">
+            <div className="flex items-center gap-1.5 font-semibold text-blue-950">
+              <CloudDownload className="h-3.5 w-3.5 text-blue-700" />
+              <span>저장 직후 기존 클라우드 규정집 서고(Store) 자동 동기화</span>
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-600">
+              다른 기기(교무실 PC ↔ 노트북)에서 이미 업로드한 Gemini File Search Store 목록을 즉시 복원합니다.
+            </div>
+          </div>
+        </label>
 
         {/* Branch B Google Search Fallback Option */}
         <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3">

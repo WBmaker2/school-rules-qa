@@ -24,6 +24,16 @@ function getDirectChildrenByLocalName(parent: Element, localName: string): Eleme
   return result;
 }
 
+function findDirectChildByLocalName(parent: Element, localName: string): Element | null {
+  for (let i = 0; i < parent.childNodes.length; i += 1) {
+    const child = parent.childNodes[i];
+    if (child.nodeType === 1 && getLocalName(child as Element) === localName) {
+      return child as Element;
+    }
+  }
+  return null;
+}
+
 function extractInlineTextFromParagraph(pElement: Element): string {
   const parts: string[] = [];
 
@@ -81,34 +91,104 @@ function extractCellText(tcElement: Element): string {
   return lines.join(' / ').replace(/\|/g, '\\|').replace(/\n+/g, ' ').trim();
 }
 
+function getPositiveIntAttr(el: Element | null, attrName: string, fallback: number): number {
+  if (!el) return fallback;
+  const raw = el.getAttribute(attrName);
+  if (!raw) return fallback;
+  const num = Number.parseInt(raw, 10);
+  return Number.isFinite(num) && num >= 1 ? num : fallback;
+}
+
+function getNonNegativeIntAttr(el: Element | null, attrName: string): number | null {
+  if (!el) return null;
+  const raw = el.getAttribute(attrName);
+  if (raw === null || raw === '') return null;
+  const num = Number.parseInt(raw, 10);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+/**
+ * Serializes OWPML <hp:tbl> into a column-aligned Markdown pipe table,
+ * resolving <hp:cellSpan colSpan/rowSpan> and <hp:cellAddr colAddr/rowAddr>
+ * via a 2D virtual grid so merged cells never shift neighboring columns.
+ */
 function serializeTableToMarkdown(tblElement: Element): string {
   const trElements = getDirectChildrenByLocalName(tblElement, 'tr');
   if (trElements.length === 0) return '';
 
-  const rows: string[][] = [];
+  const grid: Array<Array<string | undefined>> = [];
   let maxCols = 0;
 
-  for (const tr of trElements) {
+  for (let rowIdx = 0; rowIdx < trElements.length; rowIdx += 1) {
+    const tr = trElements[rowIdx];
     const tcElements = getDirectChildrenByLocalName(tr, 'tc');
-    const rowCells: string[] = [];
+    if (!grid[rowIdx]) grid[rowIdx] = [];
+
+    let cursorCol = 0;
+
     for (const tc of tcElements) {
-      rowCells.push(extractCellText(tc));
-    }
-    if (rowCells.length > 0) {
-      maxCols = Math.max(maxCols, rowCells.length);
-      rows.push(rowCells);
+      const cellSpanEl = findDirectChildByLocalName(tc, 'cellSpan');
+      const cellAddrEl = findDirectChildByLocalName(tc, 'cellAddr');
+
+      const colSpan = getPositiveIntAttr(cellSpanEl, 'colSpan', 1);
+      const rowSpan = getPositiveIntAttr(cellSpanEl, 'rowSpan', 1);
+
+      const explicitCol = getNonNegativeIntAttr(cellAddrEl, 'colAddr');
+      const explicitRow = getNonNegativeIntAttr(cellAddrEl, 'rowAddr');
+
+      const targetRow = explicitRow ?? rowIdx;
+      if (!grid[targetRow]) grid[targetRow] = [];
+
+      let targetCol: number;
+      if (explicitCol !== null && grid[targetRow][explicitCol] === undefined) {
+        targetCol = explicitCol;
+      } else {
+        while (grid[targetRow][cursorCol] !== undefined) {
+          cursorCol += 1;
+        }
+        targetCol = cursorCol;
+      }
+
+      const cellText = extractCellText(tc);
+
+      for (let r = 0; r < rowSpan; r += 1) {
+        const fillRow = targetRow + r;
+        if (!grid[fillRow]) grid[fillRow] = [];
+        for (let c = 0; c < colSpan; c += 1) {
+          const fillCol = targetCol + c;
+          if (r === 0 && c === 0) {
+            grid[fillRow][fillCol] = cellText;
+          } else if (c === 0 && r > 0) {
+            // Propagate vertical rowSpan label so LLM keeps exact row-category mapping
+            grid[fillRow][fillCol] = cellText ? `${cellText}` : '';
+          } else {
+            // Horizontal colSpan continuation cell
+            grid[fillRow][fillCol] = '';
+          }
+        }
+      }
+
+      cursorCol = Math.max(cursorCol, targetCol + colSpan);
+      maxCols = Math.max(maxCols, targetCol + colSpan);
     }
   }
 
-  if (rows.length === 0 || maxCols === 0) return '';
-
-  const normalizedRows = rows.map((row) => {
-    const padded = [...row];
-    while (padded.length < maxCols) {
-      padded.push('');
+  const normalizedRows: string[][] = [];
+  for (const row of grid) {
+    if (!row) continue;
+    const cells: string[] = [];
+    let hasAnyText = false;
+    for (let c = 0; c < maxCols; c += 1) {
+      const val = row[c] ?? '';
+      if (val) hasAnyText = true;
+      cells.push(val);
     }
-    return padded;
-  });
+    if (hasAnyText) {
+      normalizedRows.push(cells);
+    }
+  }
+
+  if (normalizedRows.length === 0 || maxCols === 0) return '';
 
   const mdLines: string[] = [];
   const header = normalizedRows[0];

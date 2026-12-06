@@ -3,25 +3,34 @@ import type {
   ActiveCitationSelection,
   AppSettings,
   ChatMessage,
+  HwpxExportOptions,
   NoticeFallbackAttachment,
   NoticeSource,
+  RevisionDraft,
+  SchoolOnboardingPack,
   UrlContextCheckResult,
 } from './types/rulesQa';
 import { ApiKeyModal } from './components/ApiKeyModal';
 import { ChatWorkspace } from './components/chat/ChatWorkspace';
 import { CitationPanel } from './components/citations/CitationPanel';
 import { HeaderBar } from './components/HeaderBar';
+import { OnboardingPackModal } from './components/OnboardingPackModal';
+import { RevisionDraftModal } from './components/RevisionDraftModal';
 import { NoticeSourcePanel } from './components/vault/NoticeSourcePanel';
 import { RegulationVaultPanel } from './components/vault/RegulationVaultPanel';
 import { useQaChat } from './hooks/useQaChat';
 import { useRegulationVault } from './hooks/useRegulationVault';
+import { formatGeminiError } from './services/gemini/geminiClient';
+import { generateRevisionDraft } from './services/gemini/revisionDraftService';
 import {
   buildMarkdownReport,
+  buildRevisionComparisonHwpx,
   buildSessionFaqHwpx,
   buildSingleQaHwpx,
   triggerBlobDownload,
 } from './services/hwpx/hwpxExportBuilder';
 import { getModeKoreanLabel, getVerdictKoreanLabel } from './services/hwpx/templates/qaSectionXml';
+import { convertPackNoticesToSources } from './services/onboardingPack';
 import {
   loadNotices,
   loadSettings,
@@ -33,8 +42,18 @@ export function App() {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [notices, setNotices] = useState<NoticeSource[]>(() => loadNotices());
   const [apiModalOpen, setApiModalOpen] = useState(false);
+  const [onboardingModalOpen, setOnboardingModalOpen] = useState(false);
   const [citationDrawerOpen, setCitationDrawerOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Revision Comparison Draft modal state
+  const [revisionModalOpen, setRevisionModalOpen] = useState(false);
+  const [revisionLoading, setRevisionLoading] = useState(false);
+  const [revisionError, setRevisionError] = useState<string | null>(null);
+  const [revisionDraft, setRevisionDraft] = useState<RevisionDraft | null>(null);
+
+  // Flag to trigger cloud sync right after saving API key
+  const [pendingCloudSync, setPendingCloudSync] = useState(false);
 
   useEffect(() => {
     saveSettings(settings);
@@ -48,17 +67,44 @@ export function App() {
     setToastMessage(msg);
     setTimeout(() => {
       setToastMessage((prev) => (prev === msg ? null : prev));
-    }, 3200);
+    }, 3400);
   }, []);
 
   const updateSettings = useCallback((patch: Partial<AppSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const hwpxExportOptions: HwpxExportOptions = {
+    approvalMode: settings.hwpxApprovalMode,
+    includePageNumbers: settings.hwpxIncludePageNumbers,
+  };
+
+  const handleUpdateHwpxOptions = useCallback(
+    (patch: Partial<HwpxExportOptions>) => {
+      updateSettings({
+        ...(patch.approvalMode !== undefined ? { hwpxApprovalMode: patch.approvalMode } : {}),
+        ...(patch.includePageNumbers !== undefined
+          ? { hwpxIncludePageNumbers: patch.includePageNumbers }
+          : {}),
+      });
+    },
+    [updateSettings]
+  );
+
   const vault = useRegulationVault({
     settings,
     onStoreNameChange: (storeName) => updateSettings({ fileSearchStoreName: storeName }),
   });
+
+  useEffect(() => {
+    if (!pendingCloudSync || !settings.apiKey.trim()) return;
+    setPendingCloudSync(false);
+    void vault.syncFromCloudStore().then((res) => {
+      if (res.syncedCount > 0) {
+        showToast(`클라우드 Store에서 규정집 ${res.syncedCount}건을 동기화했습니다.`);
+      }
+    });
+  }, [pendingCloudSync, settings.apiKey, vault, showToast]);
 
   const handleApplyUrlResults = useCallback((results: UrlContextCheckResult[]) => {
     if (results.length === 0) return;
@@ -148,14 +194,14 @@ export function App() {
   );
 
   const handleLoadSampleNotice = useCallback(() => {
-    const sampleUrl = 'https://www.sen.go.kr/notice/2026-academic-eval-guide';
+    const sampleUrl = 'https://www.gbe.kr/main/na/ntt/selectNttList.do?mi=3626&bbsId=1887';
     setNotices((prev) => {
       if (prev.some((n) => n.url === sampleUrl)) return prev;
       return [
         {
-          id: 'sample-notice-sen-2026',
+          id: 'sample-notice-gbe-2026',
           url: sampleUrl,
-          label: '2026학년도 학업성적관리 시행지침 개정 공지 (샘플)',
+          label: '경상북도교육청 2026학년도 학업성적관리 시행지침 공지 (샘플)',
           status: 'idle',
           selected: true,
           addedAt: new Date().toISOString(),
@@ -168,8 +214,26 @@ export function App() {
   const handleSetupDemoWorkspace = useCallback(() => {
     vault.loadSampleDocuments();
     handleLoadSampleNotice();
-    showToast('샘플 학교 규정집 2건과 교육청 공지 1건이 준비되었습니다.');
+    showToast('샘플 학교 규정집 2건과 경상북도교육청 공지 1건이 준비되었습니다.');
   }, [vault, handleLoadSampleNotice, showToast]);
+
+  const handleApplyOnboardingPack = useCallback(
+    (pack: SchoolOnboardingPack) => {
+      const incomingNotices = convertPackNoticesToSources(pack);
+      setNotices((prev) => {
+        const existingUrls = new Set(prev.map((n) => n.url).filter(Boolean));
+        const deduped = incomingNotices.filter((n) => !n.url || !existingUrls.has(n.url));
+        return [...deduped, ...prev];
+      });
+      updateSettings({
+        schoolName: pack.schoolName || settings.schoolName,
+        customPresets:
+          pack.presetQuestions.length > 0 ? pack.presetQuestions : settings.customPresets,
+      });
+      showToast(`"${pack.packName}"이 적용되었습니다.`);
+    },
+    [settings.schoolName, settings.customPresets, updateSettings, showToast]
+  );
 
   // Footnote click: highlight in right panel & open drawer on narrow viewports
   const handleClickFootnote = useCallback(
@@ -182,6 +246,42 @@ export function App() {
     [qa]
   );
 
+  // Revision draft handler
+  const handleOpenRevisionDraft = useCallback(
+    async (message: ChatMessage) => {
+      setRevisionModalOpen(true);
+      setRevisionLoading(true);
+      setRevisionError(null);
+      setRevisionDraft(null);
+      try {
+        const draft = await generateRevisionDraft({
+          apiKey: settings.apiKey,
+          schoolName: settings.schoolName,
+          message,
+        });
+        setRevisionDraft(draft);
+      } catch (error) {
+        setRevisionError(formatGeminiError(error));
+      } finally {
+        setRevisionLoading(false);
+      }
+    },
+    [settings.apiKey, settings.schoolName]
+  );
+
+  const handleDownloadRevisionHwpx = useCallback(
+    async (draft: RevisionDraft) => {
+      const exported = await buildRevisionComparisonHwpx(
+        draft,
+        settings.schoolName,
+        hwpxExportOptions
+      );
+      triggerBlobDownload(exported.blob, exported.fileName);
+      showToast(`신·구조문대비표(${exported.fileName})를 저장했습니다.`);
+    },
+    [settings.schoolName, hwpxExportOptions, showToast]
+  );
+
   // Export handlers
   const handleExportSingleHwpx = useCallback(
     async (targetMessage?: ChatMessage) => {
@@ -190,18 +290,22 @@ export function App() {
         showToast('내보낼 Q&A 답변을 먼저 선택해 주세요.');
         return;
       }
-      const exported = await buildSingleQaHwpx(msg, settings.schoolName);
+      const exported = await buildSingleQaHwpx(msg, settings.schoolName, hwpxExportOptions);
       triggerBlobDownload(exported.blob, exported.fileName);
       showToast(`HWPX 근거 확인서(${exported.fileName})를 저장했습니다.`);
     },
-    [qa.activeMessage, settings.schoolName, showToast]
+    [qa.activeMessage, settings.schoolName, hwpxExportOptions, showToast]
   );
 
   const handleExportSessionHwpx = useCallback(async () => {
-    const exported = await buildSessionFaqHwpx(qa.messages, settings.schoolName);
+    const exported = await buildSessionFaqHwpx(
+      qa.messages,
+      settings.schoolName,
+      hwpxExportOptions
+    );
     triggerBlobDownload(exported.blob, exported.fileName);
     showToast(`세션 인수인계 FAQ집(${exported.fileName})을 저장했습니다.`);
-  }, [qa.messages, settings.schoolName, showToast]);
+  }, [qa.messages, settings.schoolName, hwpxExportOptions, showToast]);
 
   const handleCopyMarkdown = useCallback(async () => {
     const md = buildMarkdownReport(qa.messages, settings.schoolName);
@@ -228,6 +332,8 @@ export function App() {
         messages={qa.messages}
         activeMessage={qa.activeMessage}
         onOpenApiKeyModal={() => setApiModalOpen(true)}
+        onOpenOnboardingModal={() => setOnboardingModalOpen(true)}
+        onUpdateHwpxOptions={handleUpdateHwpxOptions}
         onExportSingleHwpx={() => handleExportSingleHwpx()}
         onExportSessionHwpx={handleExportSessionHwpx}
         onCopyMarkdown={handleCopyMarkdown}
@@ -243,11 +349,19 @@ export function App() {
         <aside className="flex w-72 shrink-0 flex-col border-r border-slate-200 bg-white lg:w-[28%] lg:max-w-[380px]">
           <RegulationVaultPanel
             documents={vault.documents}
+            remoteStores={vault.remoteStores}
+            activeStoreName={settings.fileSearchStoreName}
+            hasApiKey={Boolean(settings.apiKey.trim())}
+            isSyncingCloud={vault.isSyncingCloud}
+            cloudSyncMessage={vault.cloudSyncMessage}
             quotaStatus={vault.quotaStatus}
             uploadProgressText={vault.uploadProgressText}
             uploadError={vault.uploadError}
             quotaWarning={vault.quotaWarning}
             onClearFeedback={vault.clearUploadFeedback}
+            onSyncCloudStore={async (override) => {
+              await vault.syncFromCloudStore(override);
+            }}
             onUploadFiles={vault.uploadFiles}
             onToggleSelect={vault.toggleDocumentSelection}
             onDeleteDocument={vault.deleteDocument}
@@ -268,7 +382,15 @@ export function App() {
         {/* Center Pane: Q&A Chat Workspace (44%) */}
         <div className="flex min-w-0 flex-1 flex-col">
           <ChatWorkspace
+            sessions={qa.filteredSessions}
+            activeSessionId={qa.activeSessionId}
+            sessionSearchQuery={qa.sessionSearchQuery}
+            onSessionSearchChange={qa.setSessionSearchQuery}
+            onSelectSession={qa.selectSession}
+            onCreateSession={qa.createSession}
+            onDeleteSession={qa.deleteSession}
             messages={qa.messages}
+            presetQuestions={settings.customPresets}
             activeMessageId={qa.activeMessage?.id ?? null}
             currentMode={qa.currentMode}
             hasApiKey={Boolean(settings.apiKey.trim())}
@@ -283,6 +405,7 @@ export function App() {
             onClickFootnote={handleClickFootnote}
             onToggleStep={qa.toggleChecklistStep}
             onExportSingleHwpx={(msg) => handleExportSingleHwpx(msg)}
+            onOpenRevisionDraft={handleOpenRevisionDraft}
             onOpenApiKeyModal={() => setApiModalOpen(true)}
             onSetupDemoWorkspace={handleSetupDemoWorkspace}
           />
@@ -314,7 +437,7 @@ export function App() {
         </div>
       )}
 
-      {/* A4 Official Print Sheet (visible only when printing / saving PDF) */}
+      {/* A4 Official Print Sheet */}
       <div className="print-only hidden p-4">
         <h1 className="text-center text-xl font-bold text-slate-900">
           {settings.schoolName} 학교 규정 · 교육청 공지 업무 근거 확인서
@@ -422,15 +545,39 @@ export function App() {
         })}
       </div>
 
-      {/* API Key Modal */}
+      {/* Modals */}
       <ApiKeyModal
         open={apiModalOpen}
         settings={settings}
         onClose={() => setApiModalOpen(false)}
-        onSave={(patch) => {
+        onSave={(patch, shouldSync) => {
           updateSettings(patch);
           showToast('설정이 브라우저에 저장되었습니다.');
+          if (shouldSync) {
+            setPendingCloudSync(true);
+          }
         }}
+      />
+
+      <OnboardingPackModal
+        open={onboardingModalOpen}
+        schoolName={settings.schoolName}
+        notices={notices}
+        presetQuestions={settings.customPresets}
+        onClose={() => setOnboardingModalOpen(false)}
+        onApplyPack={handleApplyOnboardingPack}
+      />
+
+      <RevisionDraftModal
+        open={revisionModalOpen}
+        loading={revisionLoading}
+        error={revisionError}
+        draft={revisionDraft}
+        schoolName={settings.schoolName}
+        exportOptions={hwpxExportOptions}
+        onUpdateExportOptions={handleUpdateHwpxOptions}
+        onDownloadHwpx={handleDownloadRevisionHwpx}
+        onClose={() => setRevisionModalOpen(false)}
       />
 
       {/* Toast Notification */}

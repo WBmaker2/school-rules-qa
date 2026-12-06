@@ -3,9 +3,11 @@ import {
   AlertOctagon,
   AlertTriangle,
   ArrowRight,
+  Brain,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  FileDiff,
   FileDown,
   HelpCircle,
   ListChecks,
@@ -27,6 +29,7 @@ interface CrossCheckCardProps {
   onToggleStep: (messageId: string, stepOrder: number) => void;
   onFollowUpClick: (question: string) => void;
   onExportSingleHwpx: (message: ChatMessage) => Promise<void>;
+  onOpenRevisionDraft: (message: ChatMessage) => Promise<void>;
 }
 
 function getVerdictStyle(verdict: CrossCheckVerdict) {
@@ -123,8 +126,10 @@ export function CrossCheckCard({
   onToggleStep,
   onFollowUpClick,
   onExportSingleHwpx,
+  onOpenRevisionDraft,
 }: CrossCheckCardProps) {
   const [checklistOpen, setChecklistOpen] = useState(true);
+  const [thoughtOpen, setThoughtOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
 
   if (message.errorMessage) {
@@ -148,6 +153,9 @@ export function CrossCheckCard({
   const checkedCount = answer.actionChecklist.filter(
     (item) => message.checkedSteps?.[item.stepOrder]
   ).length;
+  const needsRevisionTable =
+    answer.verdict === 'CONFLICT_REVIEW_NEEDED' ||
+    answer.verdict === 'NOTICE_SUPERSEDES';
 
   const handleSingleExport = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -171,7 +179,7 @@ export function CrossCheckCard({
     >
       {/* Top Verdict Banner */}
       <div className={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3 ${verdictStyle.bg}`}>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <span
             data-testid="verdict-badge"
             className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold shadow-2xs ${verdictStyle.pill}`}
@@ -190,16 +198,32 @@ export function CrossCheckCard({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={handleSingleExport}
-          disabled={exporting}
-          data-testid="card-export-hwpx-btn"
-          className="no-print inline-flex items-center gap-1 rounded-lg border border-slate-300/80 bg-white/90 px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-white hover:text-blue-800"
-        >
-          <FileDown className="h-3.5 w-3.5 text-blue-700" />
-          <span>{exporting ? '생성 중...' : '근거서 .hwpx'}</span>
-        </button>
+        <div className="no-print flex items-center gap-1.5">
+          {needsRevisionTable && (
+            <button
+              type="button"
+              data-testid="open-revision-draft-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                void onOpenRevisionDraft(message);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-400 bg-amber-100/80 px-2.5 py-1 text-[11px] font-bold text-amber-950 transition hover:bg-amber-200"
+            >
+              <FileDiff className="h-3.5 w-3.5 text-amber-800" />
+              <span>신·구조문대비표</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleSingleExport}
+            disabled={exporting}
+            data-testid="card-export-hwpx-btn"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300/80 bg-white/90 px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-white hover:text-blue-800"
+          >
+            <FileDown className="h-3.5 w-3.5 text-blue-700" />
+            <span>{exporting ? '생성 중...' : '근거서 .hwpx'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Main Summary Body */}
@@ -207,6 +231,28 @@ export function CrossCheckCard({
         <div className="text-[14px] leading-7 text-slate-800">
           {renderSummaryWithFootnotes(answer.summaryAnswer, message.id, onClickFootnote)}
         </div>
+
+        {/* Collapsible AI Thought Summary (from streaming) */}
+        {message.thoughtSummary && (
+          <div className="no-print">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setThoughtOpen((v) => !v);
+              }}
+              className="inline-flex items-center gap-1 rounded-md bg-indigo-50/80 px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
+            >
+              <Brain className="h-3 w-3" />
+              <span>AI 교차검증 추론 요약 {thoughtOpen ? '접기' : '보기'}</span>
+            </button>
+            {thoughtOpen && (
+              <div className="mt-1.5 rounded-xl border border-indigo-100 bg-indigo-50/40 p-3 text-[11px] leading-relaxed text-indigo-950">
+                {message.thoughtSummary}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Quick Citation Chips */}
         {(answer.schoolRuleRefs.length > 0 || answer.officeNoticeRefs.length > 0) && (
@@ -248,9 +294,23 @@ export function CrossCheckCard({
         {/* Conflict Detail Callout */}
         {answer.conflictDetail && (
           <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
-              <Scale className="h-4 w-4 text-amber-700" />
-              <span>학교 규정 vs 교육청 공지 대조 주의사항</span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
+                <Scale className="h-4 w-4 text-amber-700" />
+                <span>학교 규정 vs 교육청 공지 대조 주의사항</span>
+              </div>
+              {needsRevisionTable && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void onOpenRevisionDraft(message);
+                  }}
+                  className="no-print text-[11px] font-bold text-amber-800 underline hover:text-amber-950"
+                >
+                  개정안 신·구조문대비표 작성 →
+                </button>
+              )}
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-amber-900">{answer.conflictDetail}</p>
           </div>

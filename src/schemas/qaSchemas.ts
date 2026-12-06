@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import type { BranchASchoolRuleExtract, CrossCheckAnswer } from '../types/rulesQa';
+import type {
+  BranchASchoolRuleExtract,
+  CrossCheckAnswer,
+  RevisionDraft,
+  SchoolOnboardingPack,
+} from '../types/rulesQa';
 
 export const BranchASchoolRuleExtractZod = z.object({
   found: z.boolean(),
@@ -60,6 +65,50 @@ export const CrossCheckAnswerZod = z.object({
     )
     .default([]),
   followUpQuestions: z.array(z.string()).default([]),
+});
+
+export const RevisionDraftZod = z.object({
+  regulationName: z.string().default('학교 규정 개정(안)'),
+  committeeName: z.string().default('학업성적관리위원회 / 학교운영위원회'),
+  effectiveDateProposal: z.string().default('심의·공포 즉시 시행'),
+  summaryReason: z.string().default('교육청 최신 지침 및 상위 법령 개정 사항 반영'),
+  rows: z
+    .array(
+      z.object({
+        articleRef: z.string(),
+        currentClause: z.string(),
+        proposedClause: z.string(),
+        revisionReason: z.string(),
+        basisNotice: z.string().default('교육청 최신 공지'),
+      })
+    )
+    .default([]),
+});
+
+export const SchoolOnboardingPackZod = z.object({
+  schemaVersion: z.literal('1.0'),
+  packName: z.string().min(1),
+  regionName: z.string().default('경상북도교육청'),
+  schoolName: z.string().default('우리 학교'),
+  exportedAt: z.string(),
+  notices: z
+    .array(
+      z.object({
+        url: z.string(),
+        label: z.string(),
+        selected: z.boolean().optional(),
+        fallbackText: z.string().optional(),
+      })
+    )
+    .default([]),
+  presetQuestions: z
+    .array(
+      z.object({
+        category: z.string(),
+        text: z.string().min(1),
+      })
+    )
+    .default([]),
 });
 
 export const schoolRuleExtractJsonSchema = {
@@ -186,6 +235,40 @@ export const crossCheckAnswerJsonSchema = {
   },
 } as const;
 
+export const revisionDraftJsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'regulationName',
+    'committeeName',
+    'effectiveDateProposal',
+    'summaryReason',
+    'rows',
+  ],
+  properties: {
+    regulationName: { type: 'string', description: '개정 대상 규정명 (예: 학업성적관리규정)' },
+    committeeName: { type: 'string', description: '심의 기구명 (예: 학업성적관리위원회)' },
+    effectiveDateProposal: { type: 'string', description: '권장 시행일 (예: 2026년 3월 1일)' },
+    summaryReason: { type: 'string', description: '개정 취지 및 배경 1~2문장 요약' },
+    rows: {
+      type: 'array',
+      description: '신·구조문대비표 행 목록',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['articleRef', 'currentClause', 'proposedClause', 'revisionReason', 'basisNotice'],
+        properties: {
+          articleRef: { type: 'string', description: '개정 대상 조항 (예: 제14조 제2항)' },
+          currentClause: { type: 'string', description: '현행 학교 규정 조문 원문 (신설 시 <신 설>)' },
+          proposedClause: { type: 'string', description: '개정(안) 조문 (변경·추가 부분 명확히 반영)' },
+          revisionReason: { type: 'string', description: '구체적 개정 사유' },
+          basisNotice: { type: 'string', description: '근거가 되는 교육청 공지명 또는 상위 법령' },
+        },
+      },
+    },
+  },
+} as const;
+
 function extractJsonObject(raw: string): unknown {
   const trimmed = raw.trim();
   const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -244,4 +327,34 @@ export function parseCrossCheckAnswer(rawText: string): CrossCheckAnswer {
     actionChecklist: [],
     followUpQuestions: [],
   };
+}
+
+export function parseRevisionDraft(rawText: string, isDemo = false): RevisionDraft {
+  try {
+    const parsed = extractJsonObject(rawText);
+    const result = RevisionDraftZod.safeParse(parsed);
+    if (result.success) {
+      return {
+        ...result.data,
+        generatedAt: new Date().toISOString(),
+        isDemo,
+      };
+    }
+  } catch {
+    // Fallback below
+  }
+
+  return {
+    regulationName: '학교 규정 개정(안)',
+    committeeName: '관련 위원회 심의',
+    effectiveDateProposal: '공포일로부터 시행',
+    summaryReason: '교육청 최신 공지 사항 반영을 위한 조문 정비',
+    rows: [],
+    generatedAt: new Date().toISOString(),
+    isDemo,
+  };
+}
+
+export function validateOnboardingPack(raw: unknown): SchoolOnboardingPack {
+  return SchoolOnboardingPackZod.parse(raw);
 }

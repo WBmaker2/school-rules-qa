@@ -1,4 +1,12 @@
-import { CheckCircle2, GitCompareArrows, Globe, BookOpen, Loader2, ShieldAlert } from 'lucide-react';
+import {
+  Brain,
+  CheckCircle2,
+  GitCompareArrows,
+  Globe,
+  BookOpen,
+  Loader2,
+  ShieldAlert,
+} from 'lucide-react';
 import type { PipelineStepState } from '../../types/rulesQa';
 
 interface PipelineStepperProps {
@@ -16,9 +24,17 @@ export function PipelineStepper({ state }: PipelineStepperProps) {
       data-testid="pipeline-stepper"
       className="mx-auto my-3 max-w-2xl rounded-2xl border border-blue-200 bg-white p-4 shadow-xs"
     >
-      <div className="flex items-center gap-2 text-xs font-bold text-blue-900">
-        <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
-        <span>{state.message || '규정 및 공지를 분석하고 있습니다...'}</span>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs font-bold text-blue-900">
+          <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+          <span>{state.message || '규정 및 공지를 분석하고 있습니다...'}</span>
+        </div>
+        {state.streamingActive && (
+          <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-indigo-500" />
+            실시간 스트리밍
+          </span>
+        )}
       </div>
 
       {isCrossCheck && (
@@ -76,6 +92,20 @@ export function PipelineStepper({ state }: PipelineStepperProps) {
               <div className="truncate text-[10px] opacity-80">충돌·우선순위 판정</div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Real-time streaming thought_summary */}
+      {state.thoughtSummary && (
+        <div
+          data-testid="streaming-thought-summary"
+          className="mt-3 rounded-xl border border-indigo-100 bg-indigo-50/60 p-3 text-[11px] leading-relaxed text-indigo-950"
+        >
+          <div className="mb-1 flex items-center gap-1.5 text-[10px] font-bold text-indigo-700">
+            <Brain className="h-3 w-3" />
+            <span>AI 실시간 검토 요약 (thought_summary)</span>
+          </div>
+          <p className="whitespace-pre-wrap">{state.thoughtSummary}</p>
         </div>
       )}
 

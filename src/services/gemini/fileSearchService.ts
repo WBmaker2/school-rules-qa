@@ -1,9 +1,105 @@
-import type { RegulationCategory } from '../../types/rulesQa';
+import {
+  REGULATION_CATEGORIES,
+  type RegulationCategory,
+  type RegulationDocument,
+  type RemoteFileSearchStoreInfo,
+} from '../../types/rulesQa';
 import { createGeminiClient, delayMs, EMBEDDING_MODEL } from './geminiClient';
 
 export interface UploadedRegulationResult {
   storeName: string;
   remoteDocumentName?: string;
+}
+
+function isValidCategory(value: unknown): value is RegulationCategory {
+  return (
+    typeof value === 'string' &&
+    (REGULATION_CATEGORIES as readonly string[]).includes(value)
+  );
+}
+
+export async function listFileSearchStores(
+  apiKey: string
+): Promise<RemoteFileSearchStoreInfo[]> {
+  const ai = createGeminiClient(apiKey);
+  const pager = await ai.fileSearchStores.list();
+  const stores: RemoteFileSearchStoreInfo[] = [];
+
+  for await (const store of pager) {
+    if (!store?.name) continue;
+    stores.push({
+      name: store.name,
+      displayName: store.displayName || store.name,
+      embeddingModel: store.embeddingModel,
+      activeDocumentsCount: store.activeDocumentsCount
+        ? Number(store.activeDocumentsCount)
+        : 0,
+      sizeBytes: store.sizeBytes ? Number(store.sizeBytes) : undefined,
+      createTime: store.createTime,
+    });
+  }
+
+  return stores;
+}
+
+export async function syncStoreDocuments(
+  apiKey: string,
+  storeName: string
+): Promise<RegulationDocument[]> {
+  const ai = createGeminiClient(apiKey);
+  const pager = await ai.fileSearchStores.documents.list({ parent: storeName });
+  const results: RegulationDocument[] = [];
+
+  for await (const doc of pager) {
+    if (!doc?.name) continue;
+
+    let category: RegulationCategory = '기타';
+    let schoolYear = new Date().getFullYear();
+
+    if (Array.isArray(doc.customMetadata)) {
+      for (const meta of doc.customMetadata) {
+        if (meta.key === 'category' && isValidCategory(meta.stringValue)) {
+          category = meta.stringValue;
+        }
+        if (meta.key === 'schoolYear' && typeof meta.numericValue === 'number') {
+          schoolYear = meta.numericValue;
+        }
+      }
+    }
+
+    const displayName = doc.displayName || doc.name.split('/').pop() || '클라우드 규정집';
+    const lowerName = displayName.toLowerCase();
+    const originalFormat: RegulationDocument['originalFormat'] = lowerName.endsWith('.hwpx')
+      ? 'hwpx'
+      : lowerName.endsWith('.pdf')
+        ? 'pdf'
+        : 'txt';
+
+    const stateStr = String(doc.state ?? '').toUpperCase();
+    const status: RegulationDocument['status'] = stateStr.includes('FAILED')
+      ? 'error'
+      : stateStr.includes('PENDING')
+        ? 'indexing'
+        : 'ready';
+
+    results.push({
+      id: `cloud-${doc.name.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+      displayName,
+      originalFileName: displayName,
+      originalFormat,
+      category,
+      schoolYear,
+      sizeBytes: doc.sizeBytes ? Number(doc.sizeBytes) : 0,
+      remoteDocumentName: doc.name,
+      status,
+      selected: status === 'ready',
+      uploadedAt: doc.createTime || new Date().toISOString(),
+      statsSummary: '클라우드 Store 동기화 완료',
+      syncedFromCloud: true,
+    });
+  }
+
+  return results;
 }
 
 export async function ensureSchoolStore(
@@ -65,7 +161,7 @@ export async function uploadRegulationToStore(params: {
   });
 
   let pollCount = 0;
-  const maxPolls = 60; // Up to 3 minutes
+  const maxPolls = 60;
   while (!operation.done && pollCount < maxPolls) {
     pollCount += 1;
     params.onStatusUpdate?.(`벡터 색인 생성 중... (${pollCount * 3}초 경과)`);
@@ -104,25 +200,6 @@ export async function deleteRegulationFromStore(
     name: remoteDocumentName,
     config: { force: true },
   });
-}
-
-export async function listStoreDocumentNames(
-  apiKey: string,
-  storeName: string
-): Promise<Array<{ name: string; displayName?: string; sizeBytes?: number }>> {
-  const ai = createGeminiClient(apiKey);
-  const pager = await ai.fileSearchStores.documents.list({ parent: storeName });
-  const results: Array<{ name: string; displayName?: string; sizeBytes?: number }> = [];
-  for await (const doc of pager) {
-    if (doc.name) {
-      results.push({
-        name: doc.name,
-        displayName: doc.displayName,
-        sizeBytes: doc.sizeBytes ? Number(doc.sizeBytes) : undefined,
-      });
-    }
-  }
-  return results;
 }
 
 function detectImageMimeType(bytes: Uint8Array): string {

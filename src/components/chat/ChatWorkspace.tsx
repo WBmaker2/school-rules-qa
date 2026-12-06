@@ -13,33 +13,26 @@ import type {
   ActiveCitationSelection,
   ChatMessage,
   PipelineStepState,
+  PresetQuestionItem,
   QaMode,
+  QaSession,
+  SessionCategory,
 } from '../../types/rulesQa';
 import { scanAndSanitizePii } from '../../services/piiSanitizer';
 import { CrossCheckCard } from './CrossCheckCard';
 import { PipelineStepper } from './PipelineStepper';
-
-const PRESET_QUESTIONS = [
-  {
-    category: '학업성적',
-    text: '지필평가 당일 병결 학생의 인정점 산출 기준은?',
-  },
-  {
-    category: '교직원 복무',
-    text: '경조사 휴가 일수와 나이스 복무 상신 시 증빙서류는?',
-  },
-  {
-    category: '출장·여비',
-    text: '관내 출장과 관외 출장 여비 지급 기준 차이는?',
-  },
-  {
-    category: '방과후·학운위',
-    text: '방과후학교 강사 교체 시 학교운영위원회 심의 절차는?',
-  },
-];
+import { SessionSidebarBar } from './SessionSidebarBar';
 
 interface ChatWorkspaceProps {
+  sessions: QaSession[];
+  activeSessionId: string;
+  sessionSearchQuery: string;
+  onSessionSearchChange: (q: string) => void;
+  onSelectSession: (sessionId: string) => void;
+  onCreateSession: (title?: string, category?: SessionCategory) => void;
+  onDeleteSession: (sessionId: string) => void;
   messages: ChatMessage[];
+  presetQuestions: PresetQuestionItem[];
   activeMessageId: string | null;
   currentMode: QaMode;
   hasApiKey: boolean;
@@ -52,6 +45,7 @@ interface ChatWorkspaceProps {
   onClickFootnote: (selection: ActiveCitationSelection) => void;
   onToggleStep: (messageId: string, stepOrder: number) => void;
   onExportSingleHwpx: (message: ChatMessage) => Promise<void>;
+  onOpenRevisionDraft: (message: ChatMessage) => Promise<void>;
   onOpenApiKeyModal: () => void;
   onSetupDemoWorkspace: () => void;
 }
@@ -80,7 +74,15 @@ function getModeBadgeInfo(mode: QaMode) {
 }
 
 export function ChatWorkspace({
+  sessions,
+  activeSessionId,
+  sessionSearchQuery,
+  onSessionSearchChange,
+  onSelectSession,
+  onCreateSession,
+  onDeleteSession,
   messages,
+  presetQuestions,
   activeMessageId,
   currentMode,
   hasApiKey,
@@ -93,6 +95,7 @@ export function ChatWorkspace({
   onClickFootnote,
   onToggleStep,
   onExportSingleHwpx,
+  onOpenRevisionDraft,
   onOpenApiKeyModal,
   onSetupDemoWorkspace,
 }: ChatWorkspaceProps) {
@@ -105,7 +108,7 @@ export function ChatWorkspace({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, pipelineState.stage]);
+  }, [messages.length, pipelineState.stage, pipelineState.thoughtSummary]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -128,10 +131,21 @@ export function ChatWorkspace({
 
   return (
     <main className="flex min-h-0 flex-1 flex-col bg-[#F4F6FA]">
+      {/* Multi-Session Tab Bar & Keyword Search */}
+      <SessionSidebarBar
+        sessions={sessions}
+        activeSessionId={activeSessionId}
+        searchQuery={sessionSearchQuery}
+        onSearchChange={onSessionSearchChange}
+        onSelectSession={onSelectSession}
+        onCreateSession={onCreateSession}
+        onDeleteSession={onDeleteSession}
+      />
+
       {/* Scrollable Chat History */}
       <div className="workspace-scroll min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
         {messages.length === 0 ? (
-          <div className="mx-auto flex max-w-2xl flex-col items-center pt-6 pb-8">
+          <div className="mx-auto flex max-w-2xl flex-col items-center pt-5 pb-8">
             <div className="mb-3 inline-flex items-center gap-1.5 rounded-full border border-blue-200 bg-white px-3 py-1 text-[11px] font-semibold text-blue-800 shadow-2xs">
               <Sparkles className="h-3.5 w-3.5 text-blue-600" />
               <span>File Search 영구 RAG + URL Context 자동 교차 검증</span>
@@ -142,14 +156,14 @@ export function ChatWorkspace({
             </h1>
             <p className="mt-2 max-w-lg text-center text-xs leading-relaxed text-slate-600 sm:text-[13px]">
               수백 쪽 규정집(PDF·HWPX)과 교육청 공지 링크를 연결하면 <strong>몇 조 몇 항</strong>인지
-              원문 출처와 함께 답변하고, 규정과 공지가 다르면 즉시 경고 배지를 띄워줍니다.
+              원문 출처와 함께 답변하고, 규정과 공지가 다르면 신·구조문대비표(`.hwpx`)까지 자동 작성합니다.
             </p>
 
             {!hasApiKey && (
               <div className="mt-5 flex w-full flex-col items-start justify-between gap-3 rounded-2xl border border-blue-200/80 bg-white p-4 shadow-xs sm:flex-row sm:items-center">
                 <div className="text-xs leading-relaxed text-slate-700">
                   <strong className="font-bold text-slate-900">API 키 없이도 바로 체험 가능:</strong>{' '}
-                  아래 빈출 질문을 클릭하면 교차 검증·충돌 판정·각주 점프·HWPX 내보내기를 즉시 테스트할 수 있습니다.
+                  경상북도교육청 샘플 공지와 규정집으로 교차 검증·충돌 판정·신·구조문대비표 `.hwpx`를 바로 테스트해 보세요.
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <button
@@ -158,7 +172,7 @@ export function ChatWorkspace({
                     data-testid="setup-demo-workspace-btn"
                     className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
                   >
-                    샘플 자료 채우기
+                    경북 샘플 채우기
                   </button>
                   <button
                     type="button"
@@ -180,7 +194,7 @@ export function ChatWorkspace({
                 <span className="text-[11px] text-slate-400">클릭하면 바로 질의합니다</span>
               </div>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                {PRESET_QUESTIONS.map((preset) => (
+                {presetQuestions.map((preset) => (
                   <button
                     key={preset.text}
                     type="button"
@@ -230,6 +244,7 @@ export function ChatWorkspace({
                   onToggleStep={onToggleStep}
                   onFollowUpClick={(q) => void onAskQuestion(q)}
                   onExportSingleHwpx={onExportSingleHwpx}
+                  onOpenRevisionDraft={onOpenRevisionDraft}
                 />
               )
             )}
