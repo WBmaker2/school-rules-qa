@@ -71,19 +71,152 @@ export function determineQaMode(
   return 'school_only';
 }
 
-function buildFallbackAttachmentsContext(notices: NoticeSource[]): string {
+/**
+ * Builds an AIP-160 metadata_filter expression for Gemini File Search Store
+ * when the user narrowed selection to a subset of categories.
+ */
+export function buildFileSearchMetadataFilter(
+  allDocuments: RegulationDocument[],
+  activeDocs: RegulationDocument[]
+): string | undefined {
+  if (activeDocs.length === 0) return undefined;
+
+  const readyDocs = allDocuments.filter((d) => d.status === 'ready');
+  const allCategories = new Set(readyDocs.map((d) => d.category));
+  const selectedCategories = Array.from(new Set(activeDocs.map((d) => d.category)));
+
+  if (selectedCategories.length === 0) return undefined;
+
+  // Apply filter when a single category is selected, or when selection is a strict subset of vault categories
+  if (selectedCategories.length === 1) {
+    return `category = "${selectedCategories[0]}"`;
+  }
+  if (selectedCategories.length < allCategories.size) {
+    return `(${selectedCategories.map((cat) => `category = "${cat}"`).join(' OR ')})`;
+  }
+  return undefined;
+}
+
+const KOREAN_STOPWORDS = new Set([
+  '우리',
+  '학교',
+  '규정',
+  '교육청',
+  '공지',
+  '기준',
+  '관련',
+  '내용',
+  '경우',
+  '어떻게',
+  '무엇',
+  '인가요',
+  '있나요',
+  '되나요',
+  '대해',
+  '알려',
+  '주세요',
+  '확인',
+]);
+
+function extractQueryKeywords(query: string): string[] {
+  const tokens = query
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2 && !KOREAN_STOPWORDS.has(t));
+  return Array.from(new Set(tokens));
+}
+
+/**
+ * Smart keyword-guided excerpt selector for large fallback notices (>14,000 chars).
+ * Preserves document header/effective-date intro, scores article/page/table blocks
+ * against query keywords, and stitches top-relevant blocks in original reading order.
+ */
+export function selectRelevantNoticeExcerpt(
+  fullText: string,
+  query: string,
+  maxChars = 14000
+): { excerpt: string; wasTruncated: boolean } {
+  const trimmed = fullText.trim();
+  if (trimmed.length <= maxChars) {
+    return { excerpt: trimmed, wasTruncated: false };
+  }
+
+  const headerBudget = Math.min(2000, Math.floor(maxChars * 0.16));
+  const headerSlice = trimmed.slice(0, headerBudget);
+  const restText = trimmed.slice(headerBudget);
+
+  // Split into logical blocks by double newlines, page markers, or article boundaries
+  const rawBlocks = restText
+    .split(/\n{2,}|(?=\[\d+쪽\])|(?=제\s*\d+\s*조)/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+
+  const keywords = extractQueryKeywords(query);
+  const priorityBonusRegex = /시행일|개정|변경|신설|예외|인정점|휴가|출결|별표|유의사항|\|\s*---/;
+
+  const scored = rawBlocks.map((block, index) => {
+    let score = 0;
+    const lowerBlock = block.toLowerCase();
+    for (const kw of keywords) {
+      if (lowerBlock.includes(kw.toLowerCase())) {
+        score += 12;
+      }
+    }
+    if (priorityBonusRegex.test(block)) {
+      score += 4;
+    }
+    // Mild boost for concise dense blocks (articles/tables)
+    if (block.length >= 40 && block.length <= 1600) {
+      score += 1;
+    }
+    return { index, block, score };
+  });
+
+  // Sort by relevance score descending, then pick blocks up to remaining budget
+  const sortedByScore = [...scored].sort((a, b) => b.score - a.score || a.index - b.index);
+  const selectedIndices = new Set<number>();
+  let usedChars = headerSlice.length + 180; // Reserve space for notice meta line
+
+  for (const item of sortedByScore) {
+    const addition = item.block.length + 6;
+    if (usedChars + addition <= maxChars) {
+      selectedIndices.add(item.index);
+      usedChars += addition;
+    } else if (selectedIndices.size === 0) {
+      // Ensure at least one block slice is always included
+      selectedIndices.add(item.index);
+      break;
+    }
+  }
+
+  const orderedBlocks = scored
+    .filter((item) => selectedIndices.has(item.index))
+    .map((item) => item.block);
+
+  const metaNote = `[※ 대용량 공지 전문(${trimmed.length.toLocaleString()}자) 중 질의 키워드 관련 핵심 구간을 자동 발췌함]`;
+  const stitched = `${metaNote}\n\n${headerSlice}\n\n[... 중간 생략 / 핵심 발췌 구간 ...]\n\n${orderedBlocks.join('\n\n')}`;
+
+  return {
+    excerpt: stitched.slice(0, maxChars),
+    wasTruncated: true,
+  };
+}
+
+function buildFallbackAttachmentsContext(notices: NoticeSource[], query: string): string {
   const withFallback = notices.filter((n) => n.selected && n.fallbackAttachment);
   if (withFallback.length === 0) return '';
 
   return withFallback
     .map((n, idx) => {
       const att = n.fallbackAttachment!;
+      const { excerpt } = selectRelevantNoticeExcerpt(att.extractedText, query, 14000);
       return `[첨부/붙여넣기 공지 ${idx + 1}]
 제목: ${att.title}
 원본 URL: ${n.url || '(직접 첨부)'}
 형식: ${att.sourceType}${att.fileName ? ` (${att.fileName})` : ''}
 내용:
-${att.extractedText.slice(0, 14000)}`;
+${excerpt}`;
     })
     .join('\n\n---\n\n');
 }
@@ -150,7 +283,7 @@ ${urlCiteList}${failedNote}
 ${params.fallbackAttachmentsText || '(없음)'}`;
 }
 
-interface StreamedInteractionResult {
+export interface StreamedInteractionResult {
   interaction: unknown;
   outputText: string;
   thoughtSummary: string;
@@ -161,7 +294,7 @@ interface StreamedInteractionResult {
  * to provide real-time thought_summary updates in PipelineStepper.
  * Automatically falls back to unary request if streaming fails for non-rate-limit reasons.
  */
-async function runStreamedInteraction(params: {
+export async function runStreamedInteraction(params: {
   ai: ReturnType<typeof createGeminiClient>;
   request: Record<string, unknown>;
   onThoughtDelta?: (accumulatedThought: string) => void;
@@ -242,12 +375,12 @@ export async function executeQaPipeline(params: QaExecutionParams): Promise<QaEx
   const activeNoticeUrls = activeNotices
     .map((n) => n.url.trim())
     .filter((url) => /^https?:\/\//i.test(url));
-  const fallbackAttachmentsText = buildFallbackAttachmentsContext(activeNotices);
+  const fallbackAttachmentsText = buildFallbackAttachmentsContext(activeNotices, params.question);
 
-  const selectedCategories = Array.from(new Set(activeDocs.map((d) => d.category)));
+  const metadataFilter = buildFileSearchMetadataFilter(params.selectedDocuments, activeDocs);
   const categoryHint =
     activeDocs.length > 0
-      ? `우선 검토 대상 규정집: ${activeDocs.map((d) => `${d.displayName} [${d.category}]`).join(', ')}`
+      ? `검토 대상 규정집(선택된 문서만 우선 인용): ${activeDocs.map((d) => `${d.displayName} [${d.category}, ${d.schoolYear}년]`).join(', ')}`
       : '';
 
   // ---------------------------------------------------------------------------
@@ -286,10 +419,7 @@ ${params.question}
             {
               type: 'file_search',
               file_search_store_names: [params.fileSearchStoreName!],
-              metadata_filter:
-                selectedCategories.length === 1
-                  ? `category = "${selectedCategories[0]}"`
-                  : undefined,
+              metadata_filter: metadataFilter,
             },
           ],
           response_format: {
@@ -446,6 +576,7 @@ ${categoryHint}
         {
           type: 'file_search',
           file_search_store_names: [params.fileSearchStoreName!],
+          metadata_filter: metadataFilter,
         },
       ],
       response_format: {

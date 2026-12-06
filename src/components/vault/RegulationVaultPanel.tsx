@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ClipboardCheck,
   Cloud,
   Database,
   FileCode2,
@@ -11,6 +12,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   REGULATION_CATEGORIES,
@@ -41,6 +43,8 @@ interface RegulationVaultPanelProps {
   onToggleSelect: (docId: string) => void;
   onDeleteDocument: (docId: string) => Promise<void>;
   onLoadSamples: () => void;
+  onOpenAuditModal?: () => void;
+  onCloseDrawer?: () => void;
 }
 
 export function RegulationVaultPanel({
@@ -60,6 +64,8 @@ export function RegulationVaultPanel({
   onToggleSelect,
   onDeleteDocument,
   onLoadSamples,
+  onOpenAuditModal,
+  onCloseDrawer,
 }: RegulationVaultPanelProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedCategory, setSelectedCategory] = useState<RegulationCategory>('학업성적');
@@ -103,21 +109,44 @@ export function RegulationVaultPanel({
             {selectedCount}/{documents.length}
           </span>
         </div>
-        <button
-          type="button"
-          data-testid="cloud-sync-btn"
-          disabled={isSyncingCloud}
-          onClick={() => void onSyncCloudStore()}
-          title={
-            hasApiKey
-              ? '다른 기기에서 업로드한 Gemini File Search Store 목록 동기화'
-              : 'API 키 설정 후 클라우드 규정집 서고를 동기화할 수 있습니다'
-          }
-          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-semibold text-slate-700 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-800 disabled:opacity-50"
-        >
-          <RefreshCw className={`h-3 w-3 ${isSyncingCloud ? 'animate-spin text-blue-600' : ''}`} />
-          <span>클라우드 동기화</span>
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          {onOpenAuditModal && (
+            <button
+              type="button"
+              onClick={onOpenAuditModal}
+              title="선택된 규정집과 교육청 공지 전체 상충 조항 일괄 감사"
+              className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-1.5 py-1 text-[10px] font-bold text-indigo-800 transition hover:bg-indigo-100"
+            >
+              <ClipboardCheck className="h-3 w-3" />
+              <span>감사</span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="cloud-sync-btn"
+            disabled={isSyncingCloud}
+            onClick={() => void onSyncCloudStore()}
+            title={
+              hasApiKey
+                ? '다른 기기에서 업로드한 Gemini File Search Store 목록 동기화'
+                : 'API 키 설정 후 클라우드 규정집 서고를 동기화할 수 있습니다'
+            }
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-semibold text-slate-700 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-800 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${isSyncingCloud ? 'animate-spin text-blue-600' : ''}`} />
+            <span>동기화</span>
+          </button>
+          {onCloseDrawer && (
+            <button
+              type="button"
+              onClick={onCloseDrawer}
+              aria-label="자료 서고 패널 닫기"
+              className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Store Switcher (when multiple cloud stores exist) */}

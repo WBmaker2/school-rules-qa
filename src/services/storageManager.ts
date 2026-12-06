@@ -1,13 +1,17 @@
+import { validateWorkspaceBackup } from '../schemas/qaSchemas';
 import type {
   AppSettings,
   ChatMessage,
   NoticeSource,
   PresetQuestionItem,
   QaSession,
+  RegulationAuditReport,
   RegulationDocument,
   SessionCategory,
   SessionTokenStats,
+  WorkspaceBackupPayload,
 } from '../types/rulesQa';
+import { sanitizeFilename } from './hwpx/xmlEscape';
 
 const KEYS = {
   SETTINGS: 'school_rules_qa:settings:v1',
@@ -15,14 +19,19 @@ const KEYS = {
   NOTICES: 'school_rules_qa:notices:v1',
   MESSAGES_FALLBACK: 'school_rules_qa:messages:v1',
   SESSIONS_FALLBACK: 'school_rules_qa:sessions:v2',
+  AUDIT_REPORTS_FALLBACK: 'school_rules_qa:audit_reports:v1',
   ACTIVE_SESSION_ID: 'school_rules_qa:active_session_id:v2',
   STATS: 'school_rules_qa:stats:v1',
 } as const;
 
 const IDB_NAME = 'school_rules_qa_db';
-const IDB_VERSION = 1;
+const IDB_VERSION = 2;
 const STORE_KV = 'kv_store';
 const STORE_PDF_BLOBS = 'pdf_blobs';
+const STORE_TEXT_DOCS = 'text_docs';
+
+// In-memory fallback map when IndexedDB is unavailable (e.g. restricted browsers/tests)
+const memoryTextDocs = new Map<string, string>();
 
 export const DEFAULT_PRESET_QUESTIONS: PresetQuestionItem[] = [
   {
@@ -252,6 +261,9 @@ function openDatabase(): Promise<IDBDatabase | null> {
         if (!db.objectStoreNames.contains(STORE_PDF_BLOBS)) {
           db.createObjectStore(STORE_PDF_BLOBS);
         }
+        if (!db.objectStoreNames.contains(STORE_TEXT_DOCS)) {
+          db.createObjectStore(STORE_TEXT_DOCS);
+        }
       };
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => resolve(null);
@@ -382,4 +394,172 @@ export async function deleteLocalPdfBuffer(docId: string): Promise<void> {
   } catch {
     // Ignore
   }
+}
+
+export async function saveLocalTextDocument(docId: string, fullText: string): Promise<boolean> {
+  memoryTextDocs.set(docId, fullText);
+  const db = await openDatabase();
+  if (!db) return true;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_TEXT_DOCS, 'readwrite');
+      tx.objectStore(STORE_TEXT_DOCS).put(fullText, docId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export async function loadLocalTextDocument(docId: string): Promise<string | null> {
+  const db = await openDatabase();
+  if (db) {
+    try {
+      const stored = await new Promise<string | null>((resolve) => {
+        const tx = db.transaction(STORE_TEXT_DOCS, 'readonly');
+        const req = tx.objectStore(STORE_TEXT_DOCS).get(docId);
+        req.onsuccess = () => resolve((req.result as string | undefined) ?? null);
+        req.onerror = () => resolve(null);
+      });
+      if (stored !== null) return stored;
+    } catch {
+      // Fallback below
+    }
+  }
+  return memoryTextDocs.get(docId) ?? null;
+}
+
+export async function deleteLocalTextDocument(docId: string): Promise<void> {
+  memoryTextDocs.delete(docId);
+  const db = await openDatabase();
+  if (!db) return;
+  try {
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_TEXT_DOCS, 'readwrite');
+      tx.objectStore(STORE_TEXT_DOCS).delete(docId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore
+  }
+}
+
+export async function loadAuditReports(): Promise<RegulationAuditReport[]> {
+  const db = await openDatabase();
+  if (db) {
+    try {
+      const stored = await idbGet<RegulationAuditReport[]>(db, 'audit_reports');
+      if (Array.isArray(stored)) return stored;
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    return safeJsonParse<RegulationAuditReport[]>(
+      window.localStorage.getItem(KEYS.AUDIT_REPORTS_FALLBACK),
+      []
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function saveAuditReports(reports: RegulationAuditReport[]): Promise<void> {
+  const trimmed = reports.slice(0, 20);
+  const db = await openDatabase();
+  if (db) {
+    try {
+      await idbPut(db, 'audit_reports', trimmed);
+      return;
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    window.localStorage.setItem(KEYS.AUDIT_REPORTS_FALLBACK, JSON.stringify(trimmed));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function buildWorkspaceBackup(params: {
+  settings: AppSettings;
+  notices: NoticeSource[];
+  documents: RegulationDocument[];
+  sessions: QaSession[];
+  auditReports: RegulationAuditReport[];
+}): WorkspaceBackupPayload {
+  // Security guarantee: explicitly omit apiKey from settings
+  const { apiKey: _omittedApiKey, ...safeSettings } = params.settings;
+  void _omittedApiKey;
+
+  return {
+    schemaVersion: '1.0',
+    exportedAt: new Date().toISOString(),
+    schoolName: safeSettings.schoolName || '우리 학교',
+    settings: safeSettings,
+    notices: params.notices,
+    documentsMeta: params.documents.map((d) => ({
+      ...d,
+      // Local binary/text caches do not travel in JSON backup
+      hasLocalPdf: false,
+      hasLocalText: false,
+    })),
+    sessions: params.sessions,
+    auditReports: params.auditReports,
+  };
+}
+
+export function serializeWorkspaceBackup(payload: WorkspaceBackupPayload): {
+  json: string;
+  fileName: string;
+} {
+  const validated = validateWorkspaceBackup(payload);
+  // Defense-in-depth: guarantee no apiKey field exists anywhere in settings
+  const sanitizedSettings = { ...validated.settings } as Record<string, unknown>;
+  delete sanitizedSettings.apiKey;
+  delete sanitizedSettings.api_key;
+  delete sanitizedSettings.token;
+
+  const finalPayload: WorkspaceBackupPayload = {
+    ...validated,
+    settings: sanitizedSettings as WorkspaceBackupPayload['settings'],
+  };
+
+  const today = new Date().toISOString().slice(0, 10);
+  const fileName = `${sanitizeFilename(finalPayload.schoolName)}_전체워크스페이스백업_${today}.json`;
+
+  return {
+    json: JSON.stringify(finalPayload, null, 2),
+    fileName,
+  };
+}
+
+export function parseWorkspaceBackupJson(rawJson: string): WorkspaceBackupPayload {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error('올바른 워크스페이스 백업 JSON 형식이 아닙니다.');
+  }
+
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const obj = { ...(parsed as Record<string, unknown>) };
+    delete obj.apiKey;
+    delete obj.api_key;
+    delete obj.token;
+    if (obj.settings && typeof obj.settings === 'object' && !Array.isArray(obj.settings)) {
+      const sObj = { ...(obj.settings as Record<string, unknown>) };
+      delete sObj.apiKey;
+      delete sObj.api_key;
+      delete sObj.token;
+      obj.settings = sObj;
+    }
+    return validateWorkspaceBackup(obj);
+  }
+
+  return validateWorkspaceBackup(parsed);
 }

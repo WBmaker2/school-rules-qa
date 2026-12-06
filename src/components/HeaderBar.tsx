@@ -1,18 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   BookOpenCheck,
+  Check,
   ChevronDown,
+  ClipboardCheck,
   Copy,
   Download,
   FileSpreadsheet,
   FileText,
   KeyRound,
   Package,
+  PanelLeft,
   PanelRight,
   Printer,
   RotateCcw,
   Sparkles,
-  Check,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -30,12 +32,16 @@ interface HeaderBarProps {
   activeMessage: ChatMessage | null;
   onOpenApiKeyModal: () => void;
   onOpenOnboardingModal: () => void;
+  onOpenAuditModal: () => void;
+  auditAlertCount: number;
   onUpdateHwpxOptions: (patch: Partial<HwpxExportOptions>) => void;
   onExportSingleHwpx: () => Promise<void>;
   onExportSessionHwpx: () => Promise<void>;
   onCopyMarkdown: () => Promise<void>;
   onPrintA4: () => void;
   onResetSession: () => void;
+  onToggleVaultDrawer: () => void;
+  vaultSourceCount: number;
   onToggleCitationDrawer: () => void;
   citationCount: number;
 }
@@ -47,12 +53,16 @@ export function HeaderBar({
   activeMessage,
   onOpenApiKeyModal,
   onOpenOnboardingModal,
+  onOpenAuditModal,
+  auditAlertCount,
   onUpdateHwpxOptions,
   onExportSingleHwpx,
   onExportSessionHwpx,
   onCopyMarkdown,
   onPrintA4,
   onResetSession,
+  onToggleVaultDrawer,
+  vaultSourceCount,
   onToggleCitationDrawer,
   citationCount,
 }: HeaderBarProps) {
@@ -101,19 +111,32 @@ export function HeaderBar({
   };
 
   return (
-    <header className="no-print sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white/95 px-4 backdrop-blur">
-      {/* Left: Brand & Model/Cache Badges */}
-      <div className="flex min-w-0 items-center gap-3">
-        <div className="flex items-center gap-2.5">
+    <header className="no-print sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-2.5 backdrop-blur sm:gap-3 sm:px-4">
+      {/* Left: Mobile Vault Trigger + Brand & Model/Cache Badges */}
+      <div className="flex min-w-0 items-center gap-1.5 sm:gap-3">
+        <button
+          type="button"
+          onClick={onToggleVaultDrawer}
+          data-testid="toggle-vault-drawer-btn"
+          aria-label="자료 서고 및 공지 패널 열기"
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 lg:hidden"
+        >
+          <PanelLeft className="h-4 w-4 text-blue-700" />
+          <span className="rounded-full bg-blue-50 px-1.5 py-0.2 text-[10px] font-bold text-blue-800 tabular-nums">
+            {vaultSourceCount}
+          </span>
+        </button>
+
+        <div className="flex min-w-0 items-center gap-2">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#1E3A8A] text-white shadow-xs">
             <BookOpenCheck className="h-4.5 w-4.5" />
           </div>
-          <div className="min-w-0">
+          <div className="hidden min-w-0 sm:block">
             <div className="flex items-center gap-2">
               <span className="truncate text-sm font-bold tracking-tight text-slate-900">
                 학교 규정·공지 Q&A 도우미
               </span>
-              <span className="hidden rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 sm:inline-block">
+              <span className="hidden rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 md:inline-block">
                 {settings.schoolName || '우리 학교'}
               </span>
             </div>
@@ -150,7 +173,7 @@ export function HeaderBar({
       </div>
 
       {/* Right: Actions */}
-      <div className="flex items-center gap-2">
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
         {qaAnswerCount > 0 && (
           <button
             type="button"
@@ -163,13 +186,32 @@ export function HeaderBar({
           </button>
         )}
 
+        {/* Audit Dashboard Button */}
+        <button
+          type="button"
+          onClick={onOpenAuditModal}
+          data-testid="open-audit-modal-btn"
+          aria-label="규정 일괄 감사 열기"
+          className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2 py-1.5 text-xs font-semibold text-indigo-900 transition hover:bg-indigo-100 sm:gap-1.5 sm:px-2.5"
+          title="학교 규정집과 교육청 공지 전체 상충 조항 일괄 스캔"
+        >
+          <ClipboardCheck className="h-3.5 w-3.5 text-indigo-700" />
+          <span className="hidden md:inline">일괄 감사</span>
+          {auditAlertCount > 0 && (
+            <span className="rounded-full bg-rose-600 px-1.5 py-0.2 text-[10px] font-bold text-white tabular-nums">
+              {auditAlertCount}
+            </span>
+          )}
+        </button>
+
         {/* Onboarding Pack Button */}
         <button
           type="button"
           onClick={onOpenOnboardingModal}
           data-testid="onboarding-pack-btn"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-teal-300 hover:bg-teal-50 hover:text-teal-900"
-          title="경상북도교육청 표준 팩 적용 및 학교 설정 JSON 공유"
+          aria-label="교육청 온보딩 팩 및 백업 열기"
+          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-teal-300 hover:bg-teal-50 hover:text-teal-900 sm:gap-1.5 sm:px-2.5"
+          title="전국 시도교육청 팩 적용, 프리셋 편집 및 전체 백업"
         >
           <Package className="h-3.5 w-3.5 text-teal-700" />
           <span className="hidden sm:inline">온보딩 팩</span>
@@ -180,7 +222,8 @@ export function HeaderBar({
           type="button"
           onClick={onOpenApiKeyModal}
           data-testid="api-key-btn"
-          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+          aria-label={hasApiKey ? 'API 키 연결됨' : 'API 키 설정'}
+          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 text-xs font-semibold transition sm:gap-1.5 sm:px-3 ${
             hasApiKey
               ? 'border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100/70'
               : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
@@ -190,7 +233,7 @@ export function HeaderBar({
             className={`h-2 w-2 rounded-full ${hasApiKey ? 'bg-emerald-500' : 'bg-amber-500'}`}
           />
           <KeyRound className="h-3.5 w-3.5" />
-          <span>{hasApiKey ? 'API 키 연결됨' : 'API 키 설정'}</span>
+          <span className="hidden sm:inline">{hasApiKey ? 'API 키 연결됨' : 'API 키 설정'}</span>
         </button>
 
         {/* Export Dropdown */}
@@ -200,12 +243,13 @@ export function HeaderBar({
             disabled={qaAnswerCount === 0 || exportBusy}
             onClick={() => setExportOpen((v) => !v)}
             data-testid="export-menu-btn"
+            aria-label="문서 내보내기 메뉴"
             aria-expanded={exportOpen}
             aria-haspopup="menu"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1E3A8A] px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-900 disabled:cursor-not-allowed disabled:bg-slate-300"
+            className="inline-flex items-center gap-1 rounded-lg bg-[#1E3A8A] px-2 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-900 disabled:cursor-not-allowed disabled:bg-slate-300 sm:gap-1.5 sm:px-3"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>내보내기</span>
+            <span className="hidden sm:inline">내보내기</span>
             <ChevronDown className="h-3.5 w-3.5 opacity-80" />
           </button>
 
@@ -318,6 +362,7 @@ export function HeaderBar({
         <button
           type="button"
           onClick={onToggleCitationDrawer}
+          data-testid="toggle-citation-drawer-btn"
           className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 xl:hidden"
           aria-label="출처 검증 패널 열기"
         >

@@ -398,6 +398,18 @@ export function useQaChat({
     setActiveCitation(selection);
   }, []);
 
+  const replaceSessions = useCallback((nextSessions: QaSession[]) => {
+    const valid =
+      nextSessions.length > 0 ? nextSessions : [createNewSession('기본 업무 상담', '전체')];
+    setSessions(valid);
+    setActiveSessionId(valid[0].id);
+    const lastAssistant = [...valid[0].messages]
+      .reverse()
+      .find((m) => m.role === 'assistant');
+    setActiveMessageId(lastAssistant?.id ?? null);
+    setActiveCitation(null);
+  }, []);
+
   const activeMessage =
     messages.find((m) => m.id === activeMessageId && m.role === 'assistant') ??
     [...messages].reverse().find((m) => m.role === 'assistant') ??
@@ -415,6 +427,7 @@ export function useQaChat({
     renameSession,
     updateSessionCategory,
     deleteSession,
+    replaceSessions,
     clearSession: clearCurrentSession,
     messages,
     stats,

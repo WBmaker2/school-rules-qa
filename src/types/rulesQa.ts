@@ -39,6 +39,8 @@ export interface RegulationDocument {
   statsSummary?: string;
   /** Whether a local PDF binary is cached in IndexedDB for side-panel page preview */
   hasLocalPdf?: boolean;
+  /** Whether extracted full text (HWPX/TXT) is cached in IndexedDB for article context viewer */
+  hasLocalText?: boolean;
   /** Whether synced from cloud File Search Store */
   syncedFromCloud?: boolean;
 }
@@ -130,6 +132,7 @@ export interface BranchASchoolRuleExtract {
 }
 
 export interface RevisionComparisonRow {
+  id?: string;
   articleRef: string;
   currentClause: string;
   proposedClause: string;
@@ -144,6 +147,36 @@ export interface RevisionDraft {
   summaryReason: string;
   rows: RevisionComparisonRow[];
   generatedAt: string;
+  isDemo?: boolean;
+}
+
+export type AuditSeverity = 'CONFLICT_CRITICAL' | 'NOTICE_SUPERSEDES' | 'ALIGNED';
+
+export interface AuditFindingItem {
+  id: string;
+  severity: AuditSeverity;
+  regulationDocName: string;
+  articleRef: string;
+  currentClause: string;
+  noticeTitle: string;
+  noticeUrl?: string;
+  effectiveDate?: string | null;
+  noticeRequirement: string;
+  gapSummary: string;
+  suggestedClause: string;
+  revisionReason: string;
+}
+
+export interface RegulationAuditReport {
+  id: string;
+  schoolName: string;
+  createdAt: string;
+  targetDocNames: string[];
+  targetNoticeLabels: string[];
+  overallSummary: string;
+  findings: AuditFindingItem[];
+  usage?: TokenUsageMetrics;
+  thoughtSummary?: string;
   isDemo?: boolean;
 }
 
@@ -273,6 +306,26 @@ export interface SchoolOnboardingPack {
     fallbackText?: string;
   }>;
   presetQuestions: PresetQuestionItem[];
+}
+
+export interface RegionalOnboardingTemplate {
+  regionId: string;
+  regionLabel: string;
+  domainHint: string;
+  description: string;
+  pack: SchoolOnboardingPack;
+}
+
+export interface WorkspaceBackupPayload {
+  schemaVersion: '1.0';
+  exportedAt: string;
+  schoolName: string;
+  /** Security: apiKey is NEVER stored in workspace backups */
+  settings: Omit<AppSettings, 'apiKey'>;
+  notices: NoticeSource[];
+  documentsMeta: RegulationDocument[];
+  sessions: QaSession[];
+  auditReports: RegulationAuditReport[];
 }
 
 export interface AppSettings {

@@ -87,6 +87,7 @@ export function NoticeSourcePanel({
   const fallbackFileInputRef = useRef<HTMLInputElement>(null);
   const [fileTargetNoticeId, setFileTargetNoticeId] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [fileProgress, setFileProgress] = useState<string | null>(null);
 
   const pastePiiScan = scanAndSanitizePii(pasteText);
   const selectedCount = notices.filter((n) => n.selected).length;
@@ -182,7 +183,8 @@ export function NoticeSourcePanel({
         extractedText = await file.text();
         sourceType = 'txt_file';
       } else if (lower.endsWith('.pdf')) {
-        // Extract text client-side using pdfjs-dist
+        // Extract text client-side using pdfjs-dist (up to 100 pages with progress)
+        setFileProgress(`[${file.name}] PDF 문서 읽는 중...`);
         const pdfjs = await import('pdfjs-dist');
         pdfjs.GlobalWorkerOptions.workerSrc = new URL(
           'pdfjs-dist/build/pdf.worker.min.mjs',
@@ -191,8 +193,11 @@ export function NoticeSourcePanel({
         const buffer = await file.arrayBuffer();
         const pdf = await pdfjs.getDocument({ data: buffer }).promise;
         const pageTexts: string[] = [];
-        const maxPages = Math.min(pdf.numPages, 30);
+        const maxPages = Math.min(pdf.numPages, 100);
         for (let p = 1; p <= maxPages; p += 1) {
+          if (p === 1 || p % 5 === 0 || p === maxPages) {
+            setFileProgress(`[${file.name}] PDF 텍스트 추출 중 (${p}/${maxPages}쪽)...`);
+          }
           const page = await pdf.getPage(p);
           const content = await page.getTextContent();
           const text = content.items
@@ -200,7 +205,11 @@ export function NoticeSourcePanel({
             .join(' ');
           pageTexts.push(`[${p}쪽]\n${text}`);
         }
-        extractedText = `[공지 PDF: ${file.name}]\n\n${pageTexts.join('\n\n')}`;
+        const truncationNote =
+          pdf.numPages > 100
+            ? `\n\n[※ 전체 ${pdf.numPages}쪽 중 100쪽까지 추출됨]`
+            : '';
+        extractedText = `[공지 PDF: ${file.name} / ${pdf.numPages}쪽]\n\n${pageTexts.join('\n\n')}${truncationNote}`;
         sourceType = 'pdf_file';
       } else {
         setFileError('HWPX, PDF, TXT 파일만 첨부할 수 있습니다.');
@@ -225,6 +234,8 @@ export function NoticeSourcePanel({
       setFileError(
         error instanceof Error ? error.message : '공지 파일 텍스트 추출 중 오류가 발생했습니다.'
       );
+    } finally {
+      setFileProgress(null);
     }
   };
 
@@ -300,6 +311,11 @@ export function NoticeSourcePanel({
         {urlError && (
           <p className="rounded-lg bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
             {urlError}
+          </p>
+        )}
+        {fileProgress && (
+          <p className="rounded-lg bg-teal-50 px-2.5 py-1.5 text-[11px] font-medium text-teal-800">
+            {fileProgress}
           </p>
         )}
         {fileError && (
@@ -415,9 +431,19 @@ export function NoticeSourcePanel({
                       {/* Attached Fallback Chip */}
                       {notice.fallbackAttachment && (
                         <div className="mt-1.5 flex items-center justify-between gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2 py-1 text-[10px] text-indigo-900">
-                          <span className="truncate font-medium">
-                            📎 폴백 첨부: {notice.fallbackAttachment.title} (
-                            {notice.fallbackAttachment.extractedText.length.toLocaleString()}자)
+                          <span className="flex min-w-0 items-center gap-1 truncate font-medium">
+                            <span className="truncate">
+                              📎 폴백 첨부: {notice.fallbackAttachment.title} (
+                              {notice.fallbackAttachment.extractedText.length.toLocaleString()}자)
+                            </span>
+                            {notice.fallbackAttachment.extractedText.length > 14000 && (
+                              <span
+                                title="14,000자 초과 대용량 공지는 질의 키워드 기준 핵심 구간을 자동 선별 발췌합니다"
+                                className="shrink-0 rounded bg-indigo-600 px-1 py-0.5 text-[9px] font-bold text-white"
+                              >
+                                스마트 발췌
+                              </span>
+                            )}
                           </span>
                           <button
                             type="button"

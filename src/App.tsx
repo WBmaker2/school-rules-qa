@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   ActiveCitationSelection,
   AppSettings,
@@ -6,11 +6,15 @@ import type {
   HwpxExportOptions,
   NoticeFallbackAttachment,
   NoticeSource,
+  PresetQuestionItem,
+  RegulationAuditReport,
   RevisionDraft,
   SchoolOnboardingPack,
   UrlContextCheckResult,
+  WorkspaceBackupPayload,
 } from './types/rulesQa';
 import { ApiKeyModal } from './components/ApiKeyModal';
+import { AuditDashboardModal } from './components/AuditDashboardModal';
 import { ChatWorkspace } from './components/chat/ChatWorkspace';
 import { CitationPanel } from './components/citations/CitationPanel';
 import { HeaderBar } from './components/HeaderBar';
@@ -21,6 +25,11 @@ import { RegulationVaultPanel } from './components/vault/RegulationVaultPanel';
 import { useQaChat } from './hooks/useQaChat';
 import { useRegulationVault } from './hooks/useRegulationVault';
 import { formatGeminiError } from './services/gemini/geminiClient';
+import {
+  buildRevisionDraftFromAuditFindings,
+  executeRegulationAudit,
+  type AuditProgressState,
+} from './services/gemini/regulationAuditService';
 import { generateRevisionDraft } from './services/gemini/revisionDraftService';
 import {
   buildMarkdownReport,
@@ -32,8 +41,11 @@ import {
 import { getModeKoreanLabel, getVerdictKoreanLabel } from './services/hwpx/templates/qaSectionXml';
 import { convertPackNoticesToSources } from './services/onboardingPack';
 import {
+  buildWorkspaceBackup,
+  loadAuditReports,
   loadNotices,
   loadSettings,
+  saveAuditReports,
   saveNotices,
   saveSettings,
 } from './services/storageManager';
@@ -43,8 +55,21 @@ export function App() {
   const [notices, setNotices] = useState<NoticeSource[]>(() => loadNotices());
   const [apiModalOpen, setApiModalOpen] = useState(false);
   const [onboardingModalOpen, setOnboardingModalOpen] = useState(false);
+  const [vaultDrawerOpen, setVaultDrawerOpen] = useState(false);
   const [citationDrawerOpen, setCitationDrawerOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Batch Regulation Audit Dashboard state
+  const [auditModalOpen, setAuditModalOpen] = useState(false);
+  const [auditReports, setAuditReports] = useState<RegulationAuditReport[]>([]);
+  const [activeAuditReportId, setActiveAuditReportId] = useState<string | null>(null);
+  const [auditReportsLoaded, setAuditReportsLoaded] = useState(false);
+  const [auditRunning, setAuditRunning] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditProgress, setAuditProgress] = useState<AuditProgressState>({
+    stage: 'idle',
+    message: '',
+  });
 
   // Revision Comparison Draft modal state
   const [revisionModalOpen, setRevisionModalOpen] = useState(false);
@@ -62,6 +87,37 @@ export function App() {
   useEffect(() => {
     saveNotices(notices);
   }, [notices]);
+
+  useEffect(() => {
+    let active = true;
+    loadAuditReports().then((loaded) => {
+      if (!active) return;
+      setAuditReports(loaded);
+      setActiveAuditReportId(loaded[0]?.id ?? null);
+      setAuditReportsLoaded(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!auditReportsLoaded) return;
+    void saveAuditReports(auditReports);
+  }, [auditReports, auditReportsLoaded]);
+
+  // Close mobile drawers on Escape
+  useEffect(() => {
+    if (!vaultDrawerOpen && !citationDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setVaultDrawerOpen(false);
+        setCitationDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [vaultDrawerOpen, citationDrawerOpen]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -240,10 +296,121 @@ export function App() {
     (selection: ActiveCitationSelection) => {
       qa.selectCitation(selection);
       if (window.innerWidth < 1280) {
+        setVaultDrawerOpen(false);
         setCitationDrawerOpen(true);
       }
     },
     [qa]
+  );
+
+  const handleUpdatePresets = useCallback(
+    (nextPresets: PresetQuestionItem[]) => {
+      updateSettings({ customPresets: nextPresets });
+    },
+    [updateSettings]
+  );
+
+  const handleBuildWorkspaceBackup = useCallback((): WorkspaceBackupPayload => {
+    return buildWorkspaceBackup({
+      settings,
+      notices,
+      documents: vault.documents,
+      sessions: qa.sessions,
+      auditReports,
+    });
+  }, [settings, notices, vault.documents, qa.sessions, auditReports]);
+
+  const handleRestoreWorkspaceBackup = useCallback(
+    (payload: WorkspaceBackupPayload) => {
+      // Preserve current local apiKey securely while restoring everything else
+      updateSettings({
+        ...payload.settings,
+        customPresets:
+          payload.settings.customPresets.length > 0
+            ? payload.settings.customPresets
+            : settings.customPresets,
+      });
+      setNotices(payload.notices);
+      vault.replaceDocuments(payload.documentsMeta);
+      qa.replaceSessions(payload.sessions);
+      setAuditReports(payload.auditReports);
+      setActiveAuditReportId(payload.auditReports[0]?.id ?? null);
+      showToast('워크스페이스 백업을 성공적으로 복원했습니다.');
+    },
+    [updateSettings, settings.customPresets, vault, qa, showToast]
+  );
+
+  const activeAuditReport = useMemo(
+    () =>
+      auditReports.find((r) => r.id === activeAuditReportId) ?? auditReports[0] ?? null,
+    [auditReports, activeAuditReportId]
+  );
+
+  const auditAlertCount = useMemo(() => {
+    if (!activeAuditReport) return 0;
+    return activeAuditReport.findings.filter(
+      (f) => f.severity === 'CONFLICT_CRITICAL' || f.severity === 'NOTICE_SUPERSEDES'
+    ).length;
+  }, [activeAuditReport]);
+
+  const handleRunRegulationAudit = useCallback(
+    async (deepAuditMode: boolean) => {
+      setAuditRunning(true);
+      setAuditError(null);
+      setAuditProgress({
+        stage: 'extracting_notices',
+        message: '일괄 규정 감사를 준비 중입니다...',
+      });
+      try {
+        const report = await executeRegulationAudit({
+          apiKey: settings.apiKey,
+          schoolName: settings.schoolName,
+          fileSearchStoreName: settings.fileSearchStoreName,
+          allDocuments: vault.documents,
+          selectedNotices: notices,
+          deepAuditMode,
+          enableWebSearchFallback: settings.enableWebSearchFallback,
+          onProgress: setAuditProgress,
+          onUrlResults: handleApplyUrlResults,
+        });
+        setAuditReports((prev) => [report, ...prev].slice(0, 20));
+        setActiveAuditReportId(report.id);
+        const criticalCount = report.findings.filter(
+          (f) => f.severity === 'CONFLICT_CRITICAL' || f.severity === 'NOTICE_SUPERSEDES'
+        ).length;
+        showToast(
+          `일괄 규정 감사 완료: 총 ${report.findings.length}건 검토 (개정·보완 권장 ${criticalCount}건)`
+        );
+      } catch (error) {
+        const errMsg = formatGeminiError(error);
+        setAuditError(errMsg);
+        setAuditProgress({ stage: 'error', message: errMsg });
+      } finally {
+        setAuditRunning(false);
+      }
+    },
+    [
+      settings.apiKey,
+      settings.schoolName,
+      settings.fileSearchStoreName,
+      settings.enableWebSearchFallback,
+      vault.documents,
+      notices,
+      handleApplyUrlResults,
+      showToast,
+    ]
+  );
+
+  const handleCreateRevisionDraftFromAudit = useCallback(
+    (report: RegulationAuditReport, selectedFindingIds: string[]) => {
+      const mergedDraft = buildRevisionDraftFromAuditFindings(report, selectedFindingIds);
+      setAuditModalOpen(false);
+      setRevisionError(null);
+      setRevisionLoading(false);
+      setRevisionDraft(mergedDraft);
+      setRevisionModalOpen(true);
+    },
+    []
   );
 
   // Revision draft handler
@@ -322,7 +489,51 @@ export function App() {
     (qa.activeMessage?.answer?.schoolRuleRefs.length ?? 0) +
     (qa.activeMessage?.answer?.officeNoticeRefs.length ?? 0);
 
+  const vaultSourceCount =
+    vault.documents.filter((d) => d.selected && d.status === 'ready').length +
+    notices.filter((n) => n.selected).length;
+
   const printableAnswers = qa.messages.filter((m) => m.role === 'assistant' && m.answer);
+
+  const renderLeftSidebarContent = (isDrawer: boolean) => (
+    <>
+      <RegulationVaultPanel
+        documents={vault.documents}
+        remoteStores={vault.remoteStores}
+        activeStoreName={settings.fileSearchStoreName}
+        hasApiKey={Boolean(settings.apiKey.trim())}
+        isSyncingCloud={vault.isSyncingCloud}
+        cloudSyncMessage={vault.cloudSyncMessage}
+        quotaStatus={vault.quotaStatus}
+        uploadProgressText={vault.uploadProgressText}
+        uploadError={vault.uploadError}
+        quotaWarning={vault.quotaWarning}
+        onClearFeedback={vault.clearUploadFeedback}
+        onSyncCloudStore={async (override) => {
+          await vault.syncFromCloudStore(override);
+        }}
+        onUploadFiles={vault.uploadFiles}
+        onToggleSelect={vault.toggleDocumentSelection}
+        onDeleteDocument={vault.deleteDocument}
+        onLoadSamples={vault.loadSampleDocuments}
+        onOpenAuditModal={() => {
+          if (isDrawer) setVaultDrawerOpen(false);
+          setAuditModalOpen(true);
+        }}
+        onCloseDrawer={isDrawer ? () => setVaultDrawerOpen(false) : undefined}
+      />
+      <NoticeSourcePanel
+        notices={notices}
+        onAddNotice={handleAddNotice}
+        onToggleNotice={handleToggleNotice}
+        onDeleteNotice={handleDeleteNotice}
+        onAttachFallback={handleAttachFallback}
+        onRemoveFallback={handleRemoveFallback}
+        onAddStandaloneFallback={handleAddStandaloneFallback}
+        onLoadSampleNotice={handleLoadSampleNotice}
+      />
+    </>
+  );
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-[#F4F6FA]">
@@ -333,50 +544,31 @@ export function App() {
         activeMessage={qa.activeMessage}
         onOpenApiKeyModal={() => setApiModalOpen(true)}
         onOpenOnboardingModal={() => setOnboardingModalOpen(true)}
+        onOpenAuditModal={() => setAuditModalOpen(true)}
+        auditAlertCount={auditAlertCount}
         onUpdateHwpxOptions={handleUpdateHwpxOptions}
         onExportSingleHwpx={() => handleExportSingleHwpx()}
         onExportSessionHwpx={handleExportSessionHwpx}
         onCopyMarkdown={handleCopyMarkdown}
         onPrintA4={handlePrintA4}
         onResetSession={qa.clearSession}
-        onToggleCitationDrawer={() => setCitationDrawerOpen((v) => !v)}
+        onToggleVaultDrawer={() => {
+          setCitationDrawerOpen(false);
+          setVaultDrawerOpen((v) => !v);
+        }}
+        vaultSourceCount={vaultSourceCount}
+        onToggleCitationDrawer={() => {
+          setVaultDrawerOpen(false);
+          setCitationDrawerOpen((v) => !v);
+        }}
         citationCount={citationCount}
       />
 
-      {/* Main 3-Pane Workspace (28% / 44% / 28% on desktop) */}
+      {/* Main 3-Pane Workspace (28% / 44% / 28% on desktop; drawers on mobile/tablet) */}
       <div className="no-print flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Pane: Vault + Notice Sources (28%) */}
-        <aside className="flex w-72 shrink-0 flex-col border-r border-slate-200 bg-white lg:w-[28%] lg:max-w-[380px]">
-          <RegulationVaultPanel
-            documents={vault.documents}
-            remoteStores={vault.remoteStores}
-            activeStoreName={settings.fileSearchStoreName}
-            hasApiKey={Boolean(settings.apiKey.trim())}
-            isSyncingCloud={vault.isSyncingCloud}
-            cloudSyncMessage={vault.cloudSyncMessage}
-            quotaStatus={vault.quotaStatus}
-            uploadProgressText={vault.uploadProgressText}
-            uploadError={vault.uploadError}
-            quotaWarning={vault.quotaWarning}
-            onClearFeedback={vault.clearUploadFeedback}
-            onSyncCloudStore={async (override) => {
-              await vault.syncFromCloudStore(override);
-            }}
-            onUploadFiles={vault.uploadFiles}
-            onToggleSelect={vault.toggleDocumentSelection}
-            onDeleteDocument={vault.deleteDocument}
-            onLoadSamples={vault.loadSampleDocuments}
-          />
-          <NoticeSourcePanel
-            notices={notices}
-            onAddNotice={handleAddNotice}
-            onToggleNotice={handleToggleNotice}
-            onDeleteNotice={handleDeleteNotice}
-            onAttachFallback={handleAttachFallback}
-            onRemoveFallback={handleRemoveFallback}
-            onAddStandaloneFallback={handleAddStandaloneFallback}
-            onLoadSampleNotice={handleLoadSampleNotice}
-          />
+        {/* Left Pane: Vault + Notice Sources (Desktop lg+) */}
+        <aside className="hidden w-[28%] max-w-[380px] shrink-0 flex-col border-r border-slate-200 bg-white lg:flex">
+          {renderLeftSidebarContent(false)}
         </aside>
 
         {/* Center Pane: Q&A Chat Workspace (44%) */}
@@ -422,10 +614,33 @@ export function App() {
         </div>
       </div>
 
+      {/* Mobile / Tablet Left Slide Drawer for Regulation Vault + Notice Panel */}
+      {vaultDrawerOpen && (
+        <div
+          data-testid="vault-slide-drawer"
+          onClick={() => setVaultDrawerOpen(false)}
+          className="no-print fixed inset-0 z-40 flex justify-start bg-slate-900/40 backdrop-blur-[2px] lg:hidden"
+        >
+          <aside
+            onClick={(e) => e.stopPropagation()}
+            className="flex h-full w-[88vw] max-w-sm flex-col bg-white shadow-2xl"
+          >
+            {renderLeftSidebarContent(true)}
+          </aside>
+        </div>
+      )}
+
       {/* Tablet / Narrow Screen Slide Drawer for Citation Panel */}
       {citationDrawerOpen && (
-        <div className="no-print fixed inset-0 z-40 flex justify-end bg-slate-900/40 backdrop-blur-[2px] xl:hidden">
-          <div className="h-full w-full max-w-md shadow-2xl">
+        <div
+          data-testid="citation-slide-drawer"
+          onClick={() => setCitationDrawerOpen(false)}
+          className="no-print fixed inset-0 z-40 flex justify-end bg-slate-900/40 backdrop-blur-[2px] xl:hidden"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="h-full w-[90vw] max-w-md shadow-2xl"
+          >
             <CitationPanel
               message={qa.activeMessage}
               activeCitation={qa.activeCitation}
@@ -566,6 +781,26 @@ export function App() {
         presetQuestions={settings.customPresets}
         onClose={() => setOnboardingModalOpen(false)}
         onApplyPack={handleApplyOnboardingPack}
+        onUpdatePresets={handleUpdatePresets}
+        onBuildWorkspaceBackup={handleBuildWorkspaceBackup}
+        onRestoreWorkspaceBackup={handleRestoreWorkspaceBackup}
+      />
+
+      <AuditDashboardModal
+        open={auditModalOpen}
+        schoolName={settings.schoolName}
+        hasApiKey={Boolean(settings.apiKey.trim())}
+        documents={vault.documents}
+        notices={notices}
+        reports={auditReports}
+        activeReport={activeAuditReport}
+        running={auditRunning}
+        progress={auditProgress}
+        error={auditError}
+        onSelectReport={setActiveAuditReportId}
+        onRunAudit={handleRunRegulationAudit}
+        onCreateRevisionDraft={handleCreateRevisionDraftFromAudit}
+        onClose={() => setAuditModalOpen(false)}
       />
 
       <RevisionDraftModal
@@ -577,6 +812,9 @@ export function App() {
         exportOptions={hwpxExportOptions}
         onUpdateExportOptions={handleUpdateHwpxOptions}
         onDownloadHwpx={handleDownloadRevisionHwpx}
+        onCopyEdufineDraft={() =>
+          showToast('K-에듀파인 내부결재 기안문 요약을 클립보드에 복사했습니다.')
+        }
         onClose={() => setRevisionModalOpen(false)}
       />
 

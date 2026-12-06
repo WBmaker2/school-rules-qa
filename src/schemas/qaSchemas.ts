@@ -1,9 +1,12 @@
 import { z } from 'zod';
 import type {
+  AuditFindingItem,
   BranchASchoolRuleExtract,
   CrossCheckAnswer,
+  RegulationAuditReport,
   RevisionDraft,
   SchoolOnboardingPack,
+  WorkspaceBackupPayload,
 } from '../types/rulesQa';
 
 export const BranchASchoolRuleExtractZod = z.object({
@@ -109,6 +112,54 @@ export const SchoolOnboardingPackZod = z.object({
       })
     )
     .default([]),
+});
+
+export const AuditFindingItemZod = z.object({
+  id: z.string().optional(),
+  severity: z.enum(['CONFLICT_CRITICAL', 'NOTICE_SUPERSEDES', 'ALIGNED']),
+  regulationDocName: z.string().default('우리 학교 규정집'),
+  articleRef: z.string().default('관련 조항 확인 필요'),
+  currentClause: z.string().default(''),
+  noticeTitle: z.string().default('교육청 최신 공지'),
+  noticeUrl: z.string().optional(),
+  effectiveDate: z.string().nullable().optional(),
+  noticeRequirement: z.string().default(''),
+  gapSummary: z.string().default(''),
+  suggestedClause: z.string().default(''),
+  revisionReason: z.string().default('교육청 최신 지침 반영'),
+});
+
+export const RegulationAuditRawZod = z.object({
+  overallSummary: z.string().default('학교 규정집과 교육청 공지 일괄 대조 결과입니다.'),
+  findings: z.array(AuditFindingItemZod).default([]),
+});
+
+export const WorkspaceBackupZod = z.object({
+  schemaVersion: z.literal('1.0'),
+  exportedAt: z.string(),
+  schoolName: z.string().default('우리 학교'),
+  settings: z
+    .object({
+      schoolName: z.string().default('우리 학교'),
+      fileSearchStoreName: z.string().nullable().default(null),
+      enableWebSearchFallback: z.boolean().default(false),
+      deepVerifyMode: z.boolean().default(false),
+      hwpxApprovalMode: z.enum(['none', '3col', '4col']).default('3col'),
+      hwpxIncludePageNumbers: z.boolean().default(true),
+      customPresets: z
+        .array(
+          z.object({
+            category: z.string(),
+            text: z.string().min(1),
+          })
+        )
+        .default([]),
+    })
+    .strip(),
+  notices: z.array(z.any()).default([]),
+  documentsMeta: z.array(z.any()).default([]),
+  sessions: z.array(z.any()).default([]),
+  auditReports: z.array(z.any()).default([]),
 });
 
 export const schoolRuleExtractJsonSchema = {
@@ -269,6 +320,73 @@ export const revisionDraftJsonSchema = {
   },
 } as const;
 
+export const regulationAuditJsonSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['overallSummary', 'findings'],
+  properties: {
+    overallSummary: {
+      type: 'string',
+      description: '우리 학교 규정집과 교육청 최신 공지 전체 대조 결과에 대한 2~3문장 총평',
+    },
+    findings: {
+      type: 'array',
+      description: '발견된 규정·공지 대조 항목 목록 (상충·보완 필요 항목 우선)',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'severity',
+          'regulationDocName',
+          'articleRef',
+          'currentClause',
+          'noticeTitle',
+          'effectiveDate',
+          'noticeRequirement',
+          'gapSummary',
+          'suggestedClause',
+          'revisionReason',
+        ],
+        properties: {
+          severity: {
+            type: 'string',
+            enum: ['CONFLICT_CRITICAL', 'NOTICE_SUPERSEDES', 'ALIGNED'],
+            description:
+              'CONFLICT_CRITICAL(학교 규정과 직접 상충·개정 필수), NOTICE_SUPERSEDES(교육청 최신 예외/신설 지침 보완 권장), ALIGNED(상호 일치)',
+          },
+          regulationDocName: { type: 'string', description: '대상 학교 규정 문서명' },
+          articleRef: { type: 'string', description: '대상 조항 번호 (신설 시 제○조 신설)' },
+          currentClause: {
+            type: 'string',
+            description: '현행 학교 규정 원문 (신설 시 <신 설>)',
+          },
+          noticeTitle: { type: 'string', description: '근거 교육청 공지명' },
+          effectiveDate: {
+            type: ['string', 'null'],
+            description: '교육청 공지 시행일 (미상 시 null)',
+          },
+          noticeRequirement: {
+            type: 'string',
+            description: '교육청 공지에서 요구하는 핵심 변경·지침 기준',
+          },
+          gapSummary: {
+            type: 'string',
+            description: '현행 학교 규정과 교육청 공지 간의 구체적 차이점',
+          },
+          suggestedClause: {
+            type: 'string',
+            description: '학교 규정 개정(안) 추천 조문 (법령 조문체)',
+          },
+          revisionReason: {
+            type: 'string',
+            description: '신·구조문대비표에 들어갈 개정 사유 요약',
+          },
+        },
+      },
+    },
+  },
+} as const;
+
 function extractJsonObject(raw: string): unknown {
   const trimmed = raw.trim();
   const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
@@ -355,6 +473,57 @@ export function parseRevisionDraft(rawText: string, isDemo = false): RevisionDra
   };
 }
 
+export function parseRegulationAuditReport(params: {
+  rawText: string;
+  schoolName: string;
+  targetDocNames: string[];
+  targetNoticeLabels: string[];
+  isDemo?: boolean;
+}): RegulationAuditReport {
+  const now = new Date().toISOString();
+  const baseId = `audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+  try {
+    const parsed = extractJsonObject(params.rawText);
+    const result = RegulationAuditRawZod.safeParse(parsed);
+    if (result.success) {
+      const findings: AuditFindingItem[] = result.data.findings.map((item, idx) => ({
+        ...item,
+        id: item.id || `finding-${idx + 1}-${Math.random().toString(36).slice(2, 5)}`,
+      }));
+      return {
+        id: baseId,
+        schoolName: params.schoolName,
+        createdAt: now,
+        targetDocNames: params.targetDocNames,
+        targetNoticeLabels: params.targetNoticeLabels,
+        overallSummary: result.data.overallSummary,
+        findings,
+        isDemo: params.isDemo,
+      };
+    }
+  } catch {
+    // Fallback below
+  }
+
+  return {
+    id: baseId,
+    schoolName: params.schoolName,
+    createdAt: now,
+    targetDocNames: params.targetDocNames,
+    targetNoticeLabels: params.targetNoticeLabels,
+    overallSummary:
+      params.rawText.trim().slice(0, 300) ||
+      '규정집과 교육청 공지를 대조했으나 구조화된 상충 항목을 추출하지 못했습니다.',
+    findings: [],
+    isDemo: params.isDemo,
+  };
+}
+
 export function validateOnboardingPack(raw: unknown): SchoolOnboardingPack {
   return SchoolOnboardingPackZod.parse(raw);
+}
+
+export function validateWorkspaceBackup(raw: unknown): WorkspaceBackupPayload {
+  return WorkspaceBackupZod.parse(raw) as WorkspaceBackupPayload;
 }

@@ -17,9 +17,11 @@ import { extractTextFromHwpx } from '../services/hwpx/hwpxTextExtractor';
 import { calculateQuotaStatus, checkUploadQuota } from '../services/quotaEstimator';
 import {
   deleteLocalPdfBuffer,
+  deleteLocalTextDocument,
   loadDocuments,
   saveDocuments,
   saveLocalPdfBuffer,
+  saveLocalTextDocument,
 } from '../services/storageManager';
 
 export interface UseRegulationVaultParams {
@@ -100,10 +102,13 @@ export function useRegulationVault({
               id: existing.id,
               selected: existing.selected,
               hasLocalPdf: existing.hasLocalPdf,
+              hasLocalText: existing.hasLocalText,
               extractedTextPreview: existing.extractedTextPreview,
               statsSummary: existing.hasLocalPdf
                 ? '클라우드 동기화 · 로컬 PDF 미리보기 가능'
-                : rDoc.statsSummary,
+                : existing.hasLocalText
+                  ? '클라우드 동기화 · 원문 조항 뷰어 가능'
+                  : rDoc.statsSummary,
             };
           });
 
@@ -191,13 +196,15 @@ export function useRegulationVault({
           let extractedPreview: string | undefined;
           let statsSummary: string | undefined;
           let hasLocalPdf = false;
+          let hasLocalText = false;
 
           if (isHwpx) {
             setUploadProgressText(`[${file.name}] HWPX 문단 및 병합 표 구조 추출 중...`);
             const extracted = await extractTextFromHwpx(file, file.name);
             uploadBlob = new Blob([extracted.text], { type: 'text/plain;charset=utf-8' });
             extractedPreview = extracted.preview;
-            statsSummary = `구역 ${extracted.sectionCount} · 문단 ${extracted.paragraphCount} · 표 ${extracted.tableCount}`;
+            hasLocalText = await saveLocalTextDocument(docId, extracted.text);
+            statsSummary = `구역 ${extracted.sectionCount} · 문단 ${extracted.paragraphCount} · 표 ${extracted.tableCount}${hasLocalText ? ' · 원문 뷰어 가능' : ''}`;
           } else if (isPdf) {
             setUploadProgressText(`[${file.name}] 로컬 PDF 미리보기 캐시 준비 중...`);
             const buffer = await file.arrayBuffer();
@@ -207,8 +214,9 @@ export function useRegulationVault({
           } else {
             const rawText = await file.text();
             extractedPreview = rawText.slice(0, 400);
+            hasLocalText = await saveLocalTextDocument(docId, rawText);
             uploadBlob = new Blob([rawText], { type: 'text/plain;charset=utf-8' });
-            statsSummary = `${rawText.length.toLocaleString()}자 텍스트`;
+            statsSummary = `${rawText.length.toLocaleString()}자 텍스트${hasLocalText ? ' · 원문 뷰어 가능' : ''}`;
           }
 
           let remoteDocumentName: string | undefined;
@@ -250,6 +258,7 @@ export function useRegulationVault({
                     extractedTextPreview: extractedPreview,
                     statsSummary,
                     hasLocalPdf,
+                    hasLocalText,
                   }
                 : d
             )
@@ -298,6 +307,9 @@ export function useRegulationVault({
       if (target.hasLocalPdf) {
         await deleteLocalPdfBuffer(docId);
       }
+      if (target.hasLocalText) {
+        await deleteLocalTextDocument(docId);
+      }
 
       setDocuments((prev) => prev.filter((d) => d.id !== docId));
     },
@@ -305,6 +317,35 @@ export function useRegulationVault({
   );
 
   const loadSampleDocuments = useCallback(() => {
+    const sampleAcademicFullText = `[문서명: 2026_우리학교_학업성적관리규정.pdf / 샘플 체험 원문]
+
+제13조(지필평가의 실시)
+① 지필평가는 학기당 2회 실시하는 것을 원칙으로 한다.
+② 평가 문항은 교육과정 성취기준에 근거하여 공동 출제한다.
+
+제14조(결시생 인정점 부여)
+① 지필평가에 결시한 학생은 결시 사유에 따라 학업성적관리위원회 심의를 거쳐 인정점을 부여한다.
+② 제1호: 질병으로 인하여 지필평가에 결시한 학생이 의사의 진단서 또는 소견서를 결시일로부터 5일 이내에 제출한 경우, 해당 학기 내 동일 과목 지필평가 성적의 80%를 인정점으로 부여한다.
+③ 제2호: 경조사, 천재지변, 학교장 허가 대회 참가 등 출석인정 결석 사유에 해당하는 경우 100%를 인정점으로 부여한다.
+
+제15조(성적 이의신청)
+학생 및 학부모는 성적 공개일로부터 3일 이내에 담당 교사에게 이의신청을 할 수 있다.`;
+
+    const sampleServiceFullText = `[문서명: 2025_교직원_복무_매뉴얼.hwpx / 샘플 체험 원문]
+
+제7조(연가 및 병가)
+① 교직원의 연가 및 병가는 나이스(NEIS) 개인근무상황신청을 통해 사전 결재를 받아야 한다.
+
+제8조(경조사 휴가)
+① 별표 1 — 경조사별 휴가일수: 본인 결혼 5일, 배우자·본인 및 배우자의 부모 사망 5일, 조부모·외조부모 사망 2일. 사유 발생일 전후로 연속하여 실시한다.
+② 나이스 복무 상신 시 가족관계증명서 또는 사망진단서·청첩장 등 증빙서류를 첨부한다.
+
+제9조(출장 및 여비)
+관내 출장은 4시간 미만 1만원, 4시간 이상 2만원을 지급하며 공용차량 이용 시 1만원을 감액한다.`;
+
+    void saveLocalTextDocument('sample-doc-academic', sampleAcademicFullText);
+    void saveLocalTextDocument('sample-doc-service', sampleServiceFullText);
+
     const sampleDocs: RegulationDocument[] = [
       {
         id: 'sample-doc-academic',
@@ -316,8 +357,9 @@ export function useRegulationVault({
         sizeBytes: 2_450_000,
         status: 'ready',
         selected: true,
+        hasLocalText: true,
         uploadedAt: new Date().toISOString(),
-        statsSummary: '샘플 체험 규정집 · 42쪽',
+        statsSummary: '샘플 체험 규정집 · 42쪽 · 원문 뷰어 가능',
         extractedTextPreview:
           '제14조(인정점 부여) 질병으로 인하여 지필평가에 결시한 학생이 의사의 진단서를 5일 이내 제출한 경우 80%를 인정점으로 부여한다.',
       },
@@ -331,8 +373,9 @@ export function useRegulationVault({
         sizeBytes: 680_000,
         status: 'ready',
         selected: true,
+        hasLocalText: true,
         uploadedAt: new Date().toISOString(),
-        statsSummary: '샘플 HWPX · 문단 68 · 표 6',
+        statsSummary: '샘플 HWPX · 문단 68 · 표 6 · 원문 뷰어 가능',
         extractedTextPreview:
           '제8조(경조사 휴가) 본인 결혼 5일, 부모 사망 5일, 조부모·외조부모 사망 2일. 나이스 복무 상신 시 증빙서류 첨부.',
       },
@@ -343,6 +386,10 @@ export function useRegulationVault({
       const additions = sampleDocs.filter((d) => !existingIds.has(d.id));
       return [...additions, ...prev];
     });
+  }, []);
+
+  const replaceDocuments = useCallback((nextDocs: RegulationDocument[]) => {
+    setDocuments(nextDocs);
   }, []);
 
   return {
@@ -364,5 +411,6 @@ export function useRegulationVault({
     toggleDocumentSelection,
     deleteDocument,
     loadSampleDocuments,
+    replaceDocuments,
   };
 }

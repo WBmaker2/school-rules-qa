@@ -14,6 +14,10 @@ import type {
   ChatMessage,
   RegulationDocument,
 } from '../../types/rulesQa';
+import {
+  findMatchingLocalDocument,
+  matchFileCitationForRuleRef,
+} from '../../services/gemini/citationMatcher';
 import { MediaChunkPreview } from './MediaChunkPreview';
 
 interface CitationPanelProps {
@@ -41,18 +45,6 @@ export function CitationPanel({
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }, [activeCitation]);
-
-  const findLocalPdfDocId = (docName: string): string | undefined => {
-    const normalized = docName.trim().toLowerCase();
-    const match = documents.find(
-      (d) =>
-        d.hasLocalPdf &&
-        (d.displayName.toLowerCase() === normalized ||
-          d.originalFileName.toLowerCase() === normalized ||
-          normalized.includes(d.displayName.toLowerCase()))
-    );
-    return match?.id;
-  };
 
   const answer = message?.answer;
   const schoolRefs = answer?.schoolRuleRefs ?? [];
@@ -128,8 +120,12 @@ export function CitationPanel({
                     activeCitation?.messageId === message.id &&
                     activeCitation.kind === 'rule' &&
                     activeCitation.index === idx;
-                  const matchingFileCitation = fileCitations[idx];
-                  const localPdfId = findLocalPdfDocId(ref.docName);
+                  const matchingFileCitation = matchFileCitationForRuleRef(ref, fileCitations);
+                  const matchedLocalDoc = findMatchingLocalDocument(ref.docName, documents);
+                  const localPdfId = matchedLocalDoc?.hasLocalPdf ? matchedLocalDoc.id : undefined;
+                  const localTextId = matchedLocalDoc?.hasLocalText
+                    ? matchedLocalDoc.id
+                    : undefined;
 
                   return (
                     <div
@@ -173,6 +169,9 @@ export function CitationPanel({
                         apiKey={apiKey}
                         mediaId={matchingFileCitation?.mediaId}
                         localDocId={localPdfId}
+                        localTextDocId={localTextId}
+                        articleRef={ref.articleRef}
+                        exactQuote={ref.exactQuote}
                         initialPage={ref.pageNumber ?? matchingFileCitation?.pageNumber ?? 1}
                         fileName={ref.docName}
                       />
