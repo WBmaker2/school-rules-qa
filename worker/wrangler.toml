@@ -6,6 +6,22 @@ compatibility_date = "2026-03-01"
 SCHOOL_NAME = "우리 학교"
 ALLOWED_ORIGINS = "https://wbmaker2.github.io,http://localhost:5173"
 DEFAULT_STORE_NAME = ""
+# 허용할 Gemini 모델 (쉼표로 구분). 웹앱의 GEMINI_MODEL을 바꾸면 함께 바꿉니다.
+ALLOWED_MODELS = "gemini-3.5-flash-lite"
+# 횟수 제한. 교차 검증 질문 1건은 AI 질의 3~4회로 셉니다.
+AI_DAILY_LIMIT = "1000"           # 학교 전체, 하루(한국 시간 자정에 초기화)
+AI_PER_MINUTE_LIMIT = "60"        # 접속 주소별, 1분 (학교 안에서는 보통 모두 같은 주소)
+REQUESTS_PER_MINUTE_LIMIT = "240" # 접속 주소별, 1분 (AI 외 요청 포함)
+AUTH_FAILURE_LIMIT = "30"         # 접속 주소별, 10분 동안 허용하는 코드 오류
+
+# 횟수를 세는 저장소. `npx wrangler deploy` 때 자동으로 만들어지며 무료 요금제에서 쓸 수 있습니다.
+[[durable_objects.bindings]]
+name = "USAGE_LIMITER"
+class_name = "UsageLimiter"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UsageLimiter"]
 
 # Optional KV namespace for anonymous TOP FAQ analytics
 # Create via: npx wrangler kv namespace create FAQ_ANALYTICS_KV

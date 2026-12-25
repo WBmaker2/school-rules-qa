@@ -40,9 +40,17 @@ export function isRateLimitError(error: unknown): boolean {
   return /429|RESOURCE_EXHAUSTED|rate\s*limit|quota/i.test(message);
 }
 
+/** 학교 프록시가 직접 거부했을 때 보낸 안내 문구. 프록시 오류가 아니면 null입니다. */
+function readProxyNotice(error: unknown): string | null {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw.match(/\[학교 프록시\][^"\\]*/)?.[0].trim() ?? null;
+}
+
 export function formatGeminiError(error: unknown): string {
   if (!error) return '알 수 없는 오류가 발생했습니다.';
   const raw = error instanceof Error ? error.message : String(error);
+  const proxyNotice = readProxyNotice(error);
+  if (proxyNotice) return proxyNotice;
   if (/API_KEY_INVALID|API key not valid|401|403/i.test(raw)) {
     return 'API 키가 유효하지 않거나 권한이 부족합니다. Google AI Studio에서 키를 다시 확인해 주세요.';
   }
@@ -71,7 +79,7 @@ export async function withRateLimitRetry<T>(
       const result = await operation();
       return { result, retried };
     } catch (error) {
-      if (isRateLimitError(error) && attempt < backoffDelaysMs.length) {
+      if (isRateLimitError(error) && !readProxyNotice(error) && attempt < backoffDelaysMs.length) {
         retried = true;
         await delayMs(backoffDelaysMs[attempt]);
         attempt += 1;
